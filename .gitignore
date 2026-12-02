@@ -17,3 +17,6 @@ Thumbs.db
 
 # Subidas de usuarios
 uploads/
+
+# Respaldos privados de correcciones administrativas
+backups/
