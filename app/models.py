@@ -1206,6 +1206,10 @@ class ArmadoGuiaSalida(db.Model):
     modalidad_salida = db.Column(db.String(30), nullable=False, default='guia')
     cajas_json = db.Column(db.Text, nullable=True)
     estado = db.Column(db.String(40), nullable=False, default='en_transito_centro')
+    motivo_cancelacion = db.Column(db.Text, nullable=True)
+    fecha_cancelacion = db.Column(db.DateTime, nullable=True)
+    cancelado_por_id = db.Column(db.Integer, nullable=True)
+    cancelado_por_nombre = db.Column(db.String(100), nullable=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 

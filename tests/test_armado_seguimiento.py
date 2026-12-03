@@ -107,6 +107,64 @@ class DespachoTest(unittest.TestCase):
             guia.cajas_json = raw
             self.assertEqual(service.resumen_despacho([guia], ['Caja 1'], hoy=TODAY)['bultos_enviados'], 0)
 
+    def cancelada(self, cajas, instante=datetime(2026, 10, 20, 13), id_guia=2):
+        guia = self.guia(cajas, 'cancelado')
+        guia.id_guia_salida = id_guia
+        guia.fecha_cancelacion = instante
+        guia.numero_guia = f'GS-{id_guia}'
+        guia.motivo_cancelacion = 'Cambio de centro'
+        guia.cancelado_por_nombre = 'Bodega'
+        return guia
+
+    def test_cancelacion_total_expone_motivo_y_no_completa_despacho(self):
+        resultado = service.resumen_despacho([self.cancelada(['Caja 1', 'Caja 2'])], ['Caja 1', 'Caja 2'], hoy=TODAY)
+        self.assertTrue(resultado['suspendido'])
+        self.assertEqual(resultado['cancelacion']['motivo_cancelacion'], 'Cambio de centro')
+        self.assertEqual(resultado['cancelacion']['numero_guia'], 'GS-2')
+        self.assertEqual(resultado['cancelacion']['fecha_cancelacion_chile'], '2026-10-20')
+        self.assertEqual(resultado['cancelacion']['cancelado_por_nombre'], 'Bodega')
+        self.assertEqual(resultado['bultos_enviados'], 0)
+        self.assertEqual(resultado['bultos_recibidos'], 0)
+        self.assertFalse(resultado['completo'])
+        self.assertFalse(resultado['recepcion_completa'])
+
+    def test_fecha_de_cancelacion_usa_chile_no_utc_y_conserva_el_dia(self):
+        guia = self.cancelada(['Caja 1'], datetime(2026, 10, 20, 2, 59, tzinfo=timezone.utc))
+        resultado = service.resumen_despacho([guia], ['Caja 1'], hoy=TODAY)
+        self.assertEqual(resultado['cancelacion']['fecha_cancelacion_chile'], '2026-10-19')
+        self.assertTrue(resultado['suspendido'])
+
+    def test_cancelacion_parcial_no_suspende_otras_guias_activas(self):
+        guias = [self.cancelada(['Caja 1']), self.guia(['Caja 2'])]
+        resultado = service.resumen_despacho(guias, ['Caja 1', 'Caja 2'], hoy=TODAY)
+        self.assertFalse(resultado['suspendido'])
+        self.assertIsNotNone(resultado['cancelacion'])
+        self.assertEqual(resultado['bultos_enviados'], 1)
+
+    def test_reenvio_de_los_bultos_cancelados_reanuda_el_seguimiento(self):
+        guias = [self.cancelada(['Caja 1']), self.guia(['Caja 1'], fecha=TODAY)]
+        resultado = service.resumen_despacho(guias, ['Caja 1'], hoy=TODAY)
+        self.assertFalse(resultado['suspendido'])
+        self.assertIsNone(resultado['cancelacion'])
+        self.assertTrue(resultado['completo'])
+
+    def test_elige_la_cancelacion_mas_reciente_sin_inventar_fechas_legacy(self):
+        guias = [self.cancelada(['Caja 1'], datetime(2026, 10, 19, 13), 3), self.cancelada(['Caja 2'], id_guia=2)]
+        resultado = service.resumen_despacho(guias, ['Caja 1', 'Caja 2'], hoy=TODAY)
+        self.assertEqual(resultado['cancelacion']['id_guia_salida'], 2)
+        legacy = service.resumen_despacho([self.guia(['Caja 1'], 'cancelado')], ['Caja 1'], hoy=TODAY)
+        self.assertTrue(legacy['suspendido'])
+        self.assertIsNone(legacy['cancelacion']['fecha_cancelacion_chile'])
+
+    def test_ignora_cancelaciones_futuras_ajenas_y_malformadas(self):
+        guias = [self.cancelada(['Caja 1'], datetime(2026, 10, 21, 13)), self.cancelada(['Caja 99'])]
+        malformada = self.cancelada(['Caja 1'])
+        for raw in ['broken', '{}', 'null']:
+            malformada.cajas_json = raw
+            resultado = service.resumen_despacho([*guias, malformada], ['Caja 1'], hoy=TODAY)
+            self.assertFalse(resultado['suspendido'])
+            self.assertIsNone(resultado['cancelacion'])
+
 
 class SeguimientoRoutesTest(unittest.TestCase):
     @classmethod

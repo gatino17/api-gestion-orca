@@ -59,7 +59,43 @@ def resumen_despacho(guias, cajas, total_manual=0, hoy=None):
     # Legacy received guides may have no timestamp; never invent their receipt date.
     fin_recepcion = (max(fechas_recepcion.values())
                      if recepcion_completa and len(fechas_recepcion) == len(recibidas) else None)
+    canceladas = []
+    for guia in guias:
+        if str(guia.estado or '').strip().lower() != 'cancelado':
+            continue
+        try:
+            cajas_canceladas = json.loads(guia.cajas_json or '[]')
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(cajas_canceladas, list):
+            continue
+        claves = {clave for clave in (clave_bulto(caja) for caja in cajas_canceladas) if clave}
+        if esperadas:
+            claves &= esperadas
+        # Un nuevo envio de estos mismos bultos deja la cancelacion solo como historial.
+        if not claves - enviadas:
+            continue
+        instante = getattr(guia, 'fecha_cancelacion', None)
+        if instante and instante.tzinfo is None:
+            instante = instante.replace(tzinfo=timezone.utc)
+        fecha_chile = instante.astimezone(pytz.timezone('America/Santiago')).date() if instante else None
+        if fecha_chile and fecha_chile > hoy:
+            continue
+        canceladas.append((instante or datetime.min.replace(tzinfo=timezone.utc), guia.id_guia_salida or 0, guia, fecha_chile))
+    cancelacion = None
+    if canceladas:
+        instante, _, guia, fecha_chile = max(canceladas, key=lambda item: item[:2])
+        cancelacion = {
+            'id_guia_salida': guia.id_guia_salida,
+            'numero_guia': getattr(guia, 'numero_guia', None),
+            'motivo_cancelacion': getattr(guia, 'motivo_cancelacion', None),
+            'fecha_cancelacion': instante.astimezone(timezone.utc).isoformat() if fecha_chile else None,
+            'fecha_cancelacion_chile': fecha_chile.isoformat() if fecha_chile else None,
+            'cancelado_por_nombre': getattr(guia, 'cancelado_por_nombre', None),
+        }
     return {
+        'cancelacion': cancelacion,
+        'suspendido': bool(cancelacion and not enviadas),
         'total_bultos': total,
         'bultos_enviados': min(len(enviadas), total) if total else len(enviadas),
         'bultos_recibidos': min(len(recibidas), total) if total else len(recibidas),

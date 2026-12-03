@@ -433,9 +433,25 @@ def serializar_guia_salida(guia):
         "cajas": cajas,
         "total_cajas_despacho": contar_cajas_reales(cajas),
         "estado": guia.estado,
+        "motivo_cancelacion": guia.motivo_cancelacion,
+        "fecha_cancelacion": guia.fecha_cancelacion.isoformat() + 'Z' if guia.fecha_cancelacion else None,
+        "cancelado_por_id": guia.cancelado_por_id,
+        "cancelado_por_nombre": guia.cancelado_por_nombre,
         "created_at": guia.created_at.isoformat() if guia.created_at else None,
         "updated_at": guia.updated_at.isoformat() if guia.updated_at else None,
     }
+
+
+def guia_cancelada(guia):
+    return str(guia.estado or '').strip().lower() == 'cancelado'
+
+
+def validar_edicion_guia(guia, data):
+    if guia and guia_cancelada(guia):
+        return jsonify({'message': 'El despacho cancelado se conserva como historial y no se puede modificar.'}), 409
+    if str(data.get('estado') or '').strip().lower() == 'cancelado':
+        return jsonify({'message': 'Usa Cancelar despacho e indica el motivo.'}), 400
+    return None
 
 
 def usuario_actual_desde_token():
@@ -866,6 +882,9 @@ def listar_guias_salida_armado():
 def crear_guia_salida_armado():
     try:
         data = request.json or {}
+        error = validar_edicion_guia(None, data)
+        if error:
+            return error
         armado_id = data.get('armado_id')
         try:
             armado_id = int(armado_id or 0)
@@ -882,6 +901,8 @@ def crear_guia_salida_armado():
         existentes = ArmadoGuiaSalida.query.filter_by(armado_id=armado_id).order_by(ArmadoGuiaSalida.id_guia_salida.asc()).all()
         usadas = set()
         for guia in existentes:
+            if guia_cancelada(guia):
+                continue
             try:
                 cajas_existentes = json.loads(guia.cajas_json) if guia.cajas_json else []
             except Exception:
@@ -940,7 +961,10 @@ def guardar_guia_salida_armado(id_armado):
     cajas = data.get('cajas') if isinstance(data.get('cajas'), list) else []
     cajas = normalizar_lista_cajas(cajas)
 
-    guia = ArmadoGuiaSalida.query.filter_by(armado_id=id_armado).order_by(ArmadoGuiaSalida.updated_at.desc(), ArmadoGuiaSalida.id_guia_salida.desc()).first()
+    guia = ArmadoGuiaSalida.query.filter_by(armado_id=id_armado).order_by(ArmadoGuiaSalida.updated_at.desc(), ArmadoGuiaSalida.id_guia_salida.desc()).with_for_update().first()
+    error = validar_edicion_guia(guia, data)
+    if error:
+        return error
     if not guia:
         guia = ArmadoGuiaSalida(
             armado_id=id_armado,
@@ -971,8 +995,11 @@ def guardar_guia_salida_armado(id_armado):
 @armados_blueprint.route('/guias-salida/<int:id_guia_salida>', methods=['PUT'])
 def actualizar_guia_salida(id_guia_salida):
     try:
-        guia = ArmadoGuiaSalida.query.get_or_404(id_guia_salida)
+        guia = ArmadoGuiaSalida.query.filter_by(id_guia_salida=id_guia_salida).with_for_update().first_or_404()
         data = request.json or {}
+        error = validar_edicion_guia(guia, data)
+        if error:
+            return error
         numero_guia = str(data.get('numero_guia') or '').strip() or guia.numero_guia
         fecha_salida = parse_date(data.get('fecha_salida')) or guia.fecha_salida or datetime.utcnow().date()
         observacion = data.get('observacion')
@@ -991,6 +1018,8 @@ def actualizar_guia_salida(id_guia_salida):
             ).all()
             usadas = set()
             for item in otras:
+                if guia_cancelada(item):
+                    continue
                 try:
                     cajas_otras = json.loads(item.cajas_json) if item.cajas_json else []
                 except Exception:
@@ -1017,12 +1046,50 @@ def actualizar_guia_salida(id_guia_salida):
         return jsonify({"message": "Error al actualizar guia de salida", "detail": str(exc)}), 500
 
 
+@armados_blueprint.route('/guias-salida/<int:id_guia_salida>/cancelar', methods=['POST'])
+def cancelar_guia_salida(id_guia_salida):
+    usuario = usuario_actual_desde_token()
+    if not usuario:
+        return jsonify({'message': 'Debes iniciar sesion.'}), 401
+    roles = {'admin', 'superadmin', 'bodega', 'operaciones', 'almacen', 'logistica', 'logistico'}
+    if normalizar_texto(usuario.rol) not in roles:
+        return jsonify({'message': 'No tienes permiso para cancelar despachos.'}), 403
+    data = request.get_json(silent=True)
+    motivo = data.get('motivo') if isinstance(data, dict) else None
+    if not isinstance(motivo, str) or not motivo.strip() or len(motivo.strip()) > 2000:
+        return jsonify({'message': 'Indica el motivo de cancelacion (maximo 2000 caracteres).'}), 400
+    try:
+        guia = ArmadoGuiaSalida.query.filter_by(id_guia_salida=id_guia_salida).with_for_update().first()
+        if not guia:
+            return jsonify({'message': 'Guia de salida no encontrada.'}), 404
+        # Un reintento no debe sobrescribir la autoria, el motivo ni la fecha original.
+        if guia_cancelada(guia):
+            return jsonify(serializar_guia_salida(guia)), 200
+        if guia.fecha_recepcion_centro or normalizar_texto(guia.estado) not in {'en_transito_centro', 'enviado'}:
+            return jsonify({'message': 'Solo puedes cancelar un despacho que no haya sido recepcionado en centro.'}), 409
+        guia.estado = 'cancelado'
+        guia.motivo_cancelacion = motivo.strip()
+        guia.fecha_cancelacion = datetime.utcnow()
+        guia.cancelado_por_id = usuario.id
+        guia.cancelado_por_nombre = usuario.name
+        guia.updated_at = guia.fecha_cancelacion
+        db.session.commit()
+        emitir_actualizacion_armado(guia.armado_id, 'guia_salida')
+        return jsonify(serializar_guia_salida(guia)), 200
+    except SQLAlchemyError:
+        db.session.rollback()
+        current_app.logger.exception('Error al cancelar despacho')
+        return jsonify({'message': 'No se pudo cancelar el despacho. Intenta nuevamente.'}), 500
+
+
 @armados_blueprint.route('/<int:id_armado>/guia-salida/recepcion-centro', methods=['POST'])
 def marcar_recepcion_centro_guia(id_armado):
     Armado.query.get_or_404(id_armado)
-    guia = ArmadoGuiaSalida.query.filter_by(armado_id=id_armado).order_by(ArmadoGuiaSalida.updated_at.desc(), ArmadoGuiaSalida.id_guia_salida.desc()).first()
+    guia = ArmadoGuiaSalida.query.filter_by(armado_id=id_armado).order_by(ArmadoGuiaSalida.updated_at.desc(), ArmadoGuiaSalida.id_guia_salida.desc()).with_for_update().first()
     if not guia:
         return jsonify({"message": "Guia de salida no encontrada"}), 404
+    if guia_cancelada(guia):
+        return jsonify({'message': 'No se puede recepcionar un despacho cancelado.'}), 409
 
     data = request.json or {}
     fecha_recepcion = data.get('fecha_recepcion_centro')
@@ -1042,7 +1109,9 @@ def marcar_recepcion_centro_guia(id_armado):
 
 @armados_blueprint.route('/guias-salida/<int:id_guia_salida>/recepcion-centro', methods=['POST'])
 def marcar_recepcion_centro_guia_por_id(id_guia_salida):
-    guia = ArmadoGuiaSalida.query.get_or_404(id_guia_salida)
+    guia = ArmadoGuiaSalida.query.filter_by(id_guia_salida=id_guia_salida).with_for_update().first_or_404()
+    if guia_cancelada(guia):
+        return jsonify({'message': 'No se puede recepcionar un despacho cancelado.'}), 409
     data = request.json or {}
     fecha_recepcion = data.get('fecha_recepcion_centro')
     if fecha_recepcion:
@@ -1062,9 +1131,11 @@ def marcar_recepcion_centro_guia_por_id(id_guia_salida):
 @armados_blueprint.route('/<int:id_armado>/guia-salida', methods=['DELETE'])
 def eliminar_guia_salida_armado(id_armado):
     Armado.query.get_or_404(id_armado)
-    guia = ArmadoGuiaSalida.query.filter_by(armado_id=id_armado).order_by(ArmadoGuiaSalida.updated_at.desc(), ArmadoGuiaSalida.id_guia_salida.desc()).first()
+    guia = ArmadoGuiaSalida.query.filter_by(armado_id=id_armado).order_by(ArmadoGuiaSalida.updated_at.desc(), ArmadoGuiaSalida.id_guia_salida.desc()).with_for_update().first()
     if not guia:
         return jsonify({"message": "Guia de salida no encontrada"}), 404
+    if guia_cancelada(guia):
+        return jsonify({'message': 'El despacho cancelado debe conservarse en el historial.'}), 409
     db.session.delete(guia)
     db.session.commit()
     emitir_actualizacion_armado(id_armado, "guia_salida")
@@ -1073,7 +1144,9 @@ def eliminar_guia_salida_armado(id_armado):
 
 @armados_blueprint.route('/guias-salida/<int:id_guia_salida>', methods=['DELETE'])
 def eliminar_guia_salida_por_id(id_guia_salida):
-    guia = ArmadoGuiaSalida.query.get_or_404(id_guia_salida)
+    guia = ArmadoGuiaSalida.query.filter_by(id_guia_salida=id_guia_salida).with_for_update().first_or_404()
+    if guia_cancelada(guia):
+        return jsonify({'message': 'El despacho cancelado debe conservarse en el historial.'}), 409
     armado_id = guia.armado_id
     db.session.delete(guia)
     db.session.commit()

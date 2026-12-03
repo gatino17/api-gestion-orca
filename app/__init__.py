@@ -780,6 +780,10 @@ def create_app():
         _schema_exec(text("ALTER TABLE armados_guias_salida ADD COLUMN IF NOT EXISTS modalidad_salida VARCHAR(30) DEFAULT 'guia'"))
         _schema_exec(text("ALTER TABLE armados_guias_salida ADD COLUMN IF NOT EXISTS cajas_json TEXT"))
         _schema_exec(text("ALTER TABLE armados_guias_salida ADD COLUMN IF NOT EXISTS estado VARCHAR(40) DEFAULT 'en_transito_centro'"))
+        _schema_exec(text("ALTER TABLE armados_guias_salida ADD COLUMN IF NOT EXISTS motivo_cancelacion TEXT"))
+        _schema_exec(text("ALTER TABLE armados_guias_salida ADD COLUMN IF NOT EXISTS fecha_cancelacion TIMESTAMP"))
+        _schema_exec(text("ALTER TABLE armados_guias_salida ADD COLUMN IF NOT EXISTS cancelado_por_id INTEGER"))
+        _schema_exec(text("ALTER TABLE armados_guias_salida ADD COLUMN IF NOT EXISTS cancelado_por_nombre VARCHAR(100)"))
         _schema_exec(text("ALTER TABLE armados_guias_salida ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP"))
         _schema_exec(text("ALTER TABLE armados_guias_salida ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP"))
         _schema_exec(
