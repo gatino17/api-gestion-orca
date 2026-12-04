@@ -785,6 +785,21 @@ class SeguimientoRoutesTest(unittest.TestCase):
         self.assertEqual(tracking['asignacion_instalacion']['actividad_id'], result.get_json()['id_actividad'])
         self.assertEqual(self.client.put(path, json={'estado': 'En progreso'}).status_code, 400)
 
+    def test_calendar_cancel_preserves_history_dates_installers_and_armado(self):
+        actividad_id = self.actividad.id_actividad
+        antes = next(item for item in self.client.get('/actividades/').get_json() if item['id_actividad'] == actividad_id)
+        path = '/actividades/' + str(actividad_id)
+        with patch.object(actividades_routes, 'emit_actividad_event') as evento:
+            response = self.client.put(path, json={'estado': 'Cancelado'}, headers=self.headers())
+        self.assertEqual(response.status_code, 200, response.get_json())
+        despues = next(item for item in self.client.get('/actividades/').get_json() if item['id_actividad'] == actividad_id)
+        self.assertEqual(despues, {**antes, 'estado': 'Cancelado'})
+        self.assertEqual(self.armado.estado, 'finalizado')
+        self.assertEqual(self.armado.centro_id, 1)
+        self.assertEqual(models.Actividad.query.count(), 1)
+        evento.assert_called_once()
+        self.assertEqual(evento.call_args.args[1]['estado'], 'Cancelado')
+
     def test_unrelated_activities_are_not_automatically_linked_by_center(self):
         db.session.delete(self.actividad)
         db.session.commit()
