@@ -1,11 +1,13 @@
 from datetime import datetime, timezone
 import json
+import unicodedata
 
 import jwt
 from sqlalchemy import func, or_
-from flask import Blueprint, current_app, jsonify, request
+from flask import Blueprint, current_app, g, jsonify, request
 
 from ..database import db
+from ..socketio_ext import emit_inventario_event
 from ..models import (
     BodegaInventarioEquipo,
     Centro,
@@ -25,7 +27,32 @@ ESTADOS_VALIDOS = {"pendiente", "en_revision", "diagnosticado", "cerrado", "anul
 RESULTADOS_VALIDOS = {"operativo", "no_operativo", "reparable", "no_reparable", "requiere_repuesto", ""}
 
 
+def _evento_revision(orden, tipo, areas_anteriores=None):
+    # Broadcast invalidation metadata only; details still require authorized REST access.
+    detalles = list(orden.detalles or [])
+    bodega_ids = {d.bodega_equipo_id for d in detalles if d.bodega_equipo_id}
+    retiro_ids = {d.retiro_equipo_id for d in detalles if d.retiro_equipo_id}
+    series = {(d.numero_serie or '').strip().lower() for d in detalles if (d.numero_serie or '').strip()}
+    areas = set(areas_anteriores or []) | {orden.area}
+    if bodega_ids or retiro_ids or series:
+        relacionadas = db.session.query(RevisionEquipoOrden.area).join(RevisionEquipoDetalle).filter(or_(
+            RevisionEquipoDetalle.bodega_equipo_id.in_(bodega_ids),
+            RevisionEquipoDetalle.retiro_equipo_id.in_(retiro_ids),
+            func.lower(func.trim(RevisionEquipoDetalle.numero_serie)).in_(series),
+        )).distinct().all()
+        areas.update(area for (area,) in relacionadas)
+    return {
+        'tipo': tipo,
+        'id_revision_orden': orden.id_revision_orden,
+        'areas': sorted(area for area in areas if area),
+        'ids_bodega_equipo': sorted(bodega_ids),
+        'ids_retiro_equipo': sorted(retiro_ids),
+    }
+
+
 def _usuario_actual():
+    if hasattr(g, 'revision_usuario'):
+        return g.revision_usuario
     token_header = request.headers.get("Authorization") or ""
     if not token_header.startswith("Bearer "):
         return None
@@ -49,6 +76,46 @@ def _usuario_actual():
     return None
 
 
+@revision_equipos_blueprint.before_request
+def limitar_acceso_departamento():
+    if request.method == 'OPTIONS':
+        return None
+    usuario = _usuario_actual()
+    if not usuario:
+        return jsonify({'error': 'Sesion invalida o expirada.'}), 401
+    g.revision_usuario = usuario
+    rol = ''.join(c for c in unicodedata.normalize('NFD', usuario.rol or '') if not unicodedata.combining(c))
+    rol = ' '.join(rol.lower().replace('_', ' ').replace('-', ' ').split())
+    g.revision_area = 'energia' if rol == 'departamento energia' else None
+
+
+def _consulta_ordenes():
+    query = RevisionEquipoOrden.query
+    if g.revision_area:
+        query = query.filter(RevisionEquipoOrden.area == g.revision_area)
+    return query
+
+
+def _detalles_con_revision_posterior():
+    # Check global asset history without exposing another department's orders.
+    rows = db.session.query(
+        RevisionEquipoDetalle.id_revision_detalle, RevisionEquipoDetalle.bodega_equipo_id,
+        RevisionEquipoDetalle.retiro_equipo_id, RevisionEquipoDetalle.numero_serie,
+    ).order_by(RevisionEquipoDetalle.revision_orden_id.desc(), RevisionEquipoDetalle.id_revision_detalle.desc()).all()
+    vistos, superados = set(), set()
+    for row in rows:
+        serie = (row.numero_serie or '').strip().lower()
+        claves = {clave for clave in (
+            f'bodega:{row.bodega_equipo_id}' if row.bodega_equipo_id else None,
+            f'retiro:{row.retiro_equipo_id}' if row.retiro_equipo_id else None,
+            f'serie:{serie}' if serie else None,
+        ) if clave}
+        if claves.intersection(vistos):
+            superados.add(row.id_revision_detalle)
+        vistos.update(claves)
+    return superados
+
+
 def _fecha_ingreso_bodega(d: RevisionEquipoDetalle):
     retiro_equipo = d.retiro_equipo.retiro if d.retiro_equipo else None
     retiro_orden = d.orden.retiro if d.orden else None
@@ -68,7 +135,7 @@ def _fecha_ingreso_bodega(d: RevisionEquipoDetalle):
     return None, None
 
 
-def _serialize_detalle(d: RevisionEquipoDetalle):
+def _serialize_detalle(d: RevisionEquipoDetalle, detalles_superados=None):
     fecha_ingreso, origen_ingreso = _fecha_ingreso_bodega(d)
     return {
         "id_revision_detalle": d.id_revision_detalle,
@@ -85,12 +152,15 @@ def _serialize_detalle(d: RevisionEquipoDetalle):
         "diagnostico": d.diagnostico,
         "resultado": d.resultado,
         "disponible_bodega": bool(d.disponible_bodega),
+        "tiene_revision_posterior": d.id_revision_detalle in (detalles_superados or set()),
         "fecha_disponible_bodega": d.fecha_disponible_bodega.isoformat() if d.fecha_disponible_bodega else None,
         "updated_at": d.updated_at.isoformat() if d.updated_at else None,
     }
 
 
-def _serialize_orden(o: RevisionEquipoOrden, include_detalles=True):
+def _serialize_orden(o: RevisionEquipoOrden, include_detalles=True, detalles_superados=None):
+    if detalles_superados is None and getattr(g, 'revision_area', None):
+        detalles_superados = _detalles_con_revision_posterior()
     centro = o.centro
     cliente = centro.cliente if centro else None
     retiro = o.retiro
@@ -134,7 +204,7 @@ def _serialize_orden(o: RevisionEquipoOrden, include_detalles=True):
             "tecnico_2": retiro.tecnico_2 if retiro else None,
             "observacion": retiro.observacion if retiro else None,
         } if retiro else None,
-        "detalles": [_serialize_detalle(d) for d in (o.detalles or [])] if include_detalles else [],
+        "detalles": [_serialize_detalle(d, detalles_superados) for d in (o.detalles or [])] if include_detalles else [],
         "eventos": [
             {
                 "id_evento": ev.id_evento,
@@ -157,7 +227,9 @@ def listar_ordenes():
         area = (request.args.get("area") or "").strip().lower()
         asignado_user_id = request.args.get("asignado_user_id", type=int)
 
-        query = RevisionEquipoOrden.query
+        if g.revision_area and area and area != g.revision_area:
+            return jsonify({'error': 'Solo puedes consultar el departamento Energia.'}), 403
+        query = _consulta_ordenes()
         if estado:
             query = query.filter(RevisionEquipoOrden.estado == estado)
         if area:
@@ -169,7 +241,8 @@ def listar_ordenes():
             RevisionEquipoOrden.fecha_asignacion.desc(),
             RevisionEquipoOrden.id_revision_orden.desc(),
         ).all()
-        return jsonify([_serialize_orden(o, include_detalles=True) for o in rows]), 200
+        superados = _detalles_con_revision_posterior() if g.revision_area else set()
+        return jsonify([_serialize_orden(o, include_detalles=True, detalles_superados=superados) for o in rows]), 200
     except Exception as e:
         return jsonify({"error": f"Error al listar ordenes de revision: {str(e)}"}), 500
 
@@ -177,7 +250,7 @@ def listar_ordenes():
 @revision_equipos_blueprint.route("/ordenes/<int:id_orden>", methods=["GET"])
 def obtener_orden(id_orden):
     try:
-        row = RevisionEquipoOrden.query.get(id_orden)
+        row = _consulta_ordenes().filter_by(id_revision_orden=id_orden).first()
         if not row:
             return jsonify({"error": "Orden no encontrada"}), 404
         return jsonify(_serialize_orden(row, include_detalles=True)), 200
@@ -192,6 +265,8 @@ def crear_orden():
         area = str(data.get("area") or "").strip().lower()
         if area not in AREAS_VALIDAS:
             return jsonify({"error": "area invalida"}), 400
+        if g.revision_area and area != g.revision_area:
+            return jsonify({'error': 'Solo puedes crear revisiones del departamento Energia.'}), 403
 
         retiro_id = data.get("retiro_terreno_id")
         retiro = RetiroTerreno.query.get(retiro_id) if retiro_id else None
@@ -308,6 +383,7 @@ def crear_orden():
                 )
 
         db.session.commit()
+        emit_inventario_event('revision_updated', _evento_revision(orden, 'orden_creada'))
         return jsonify({"message": "Orden de revision creada", "orden": _serialize_orden(orden, include_detalles=True)}), 201
     except Exception as e:
         db.session.rollback()
@@ -318,17 +394,20 @@ def crear_orden():
 def actualizar_orden(id_orden):
     data = request.get_json() or {}
     try:
-        orden = RevisionEquipoOrden.query.get(id_orden)
+        orden = _consulta_ordenes().filter_by(id_revision_orden=id_orden).first()
         if not orden:
             return jsonify({"error": "Orden no encontrada"}), 404
         detalles_orden = list(orden.detalles or [])
         if detalles_orden and all(bool(detalle.disponible_bodega) for detalle in detalles_orden):
             return jsonify({"error": "La orden ya forma parte del historial y no puede modificarse"}), 409
 
+        areas_anteriores = _evento_revision(orden, 'antes_de_editar')['areas']
         if "area" in data:
             area = str(data.get("area") or "").strip().lower()
             if area not in AREAS_VALIDAS:
                 return jsonify({"error": "area invalida"}), 400
+            if g.revision_area and area != g.revision_area:
+                return jsonify({'error': 'No puedes cambiar la orden a otro departamento.'}), 403
             orden.area = area
 
         estado_anterior = str(orden.estado or "").lower()
@@ -405,6 +484,7 @@ def actualizar_orden(id_orden):
                     d.codigo = str(raw.get("codigo") or "").strip() or None
 
         db.session.commit()
+        emit_inventario_event('revision_updated', _evento_revision(orden, 'orden_actualizada', areas_anteriores))
         return jsonify({"message": "Orden actualizada", "orden": _serialize_orden(orden, include_detalles=True)}), 200
     except Exception as e:
         db.session.rollback()
@@ -414,13 +494,15 @@ def actualizar_orden(id_orden):
 @revision_equipos_blueprint.route("/ordenes/<int:id_orden>", methods=["DELETE"])
 def eliminar_orden(id_orden):
     try:
-        orden = RevisionEquipoOrden.query.get(id_orden)
+        orden = _consulta_ordenes().filter_by(id_revision_orden=id_orden).first()
         if not orden:
             return jsonify({"error": "Orden no encontrada"}), 404
         if str(orden.estado or "").lower() in {"cerrado", "anulado"} or orden.eventos:
             return jsonify({"error": "La orden tiene historial y no puede eliminarse"}), 409
+        evento = _evento_revision(orden, 'orden_eliminada')
         db.session.delete(orden)
         db.session.commit()
+        emit_inventario_event('revision_updated', evento)
         return jsonify({"message": "Orden eliminada"}), 200
     except Exception as e:
         db.session.rollback()
@@ -432,7 +514,7 @@ def eliminar_orden(id_orden):
 def devolver_operativos_bodega(id_orden):
     data = request.get_json() or {}
     try:
-        orden = RevisionEquipoOrden.query.filter_by(id_revision_orden=id_orden).with_for_update().first()
+        orden = _consulta_ordenes().filter_by(id_revision_orden=id_orden).with_for_update().first()
         if not orden:
             return jsonify({"error": "Orden no encontrada"}), 404
 
@@ -516,6 +598,7 @@ def devolver_operativos_bodega(id_orden):
             orden.estado = "diagnosticado"
 
         db.session.commit()
+        emit_inventario_event('revision_updated', _evento_revision(orden, 'equipos_entregados'))
         return jsonify({
             "message": f"Equipos devueltos a bodega: {actualizados}",
             "orden": _serialize_orden(orden, include_detalles=True),

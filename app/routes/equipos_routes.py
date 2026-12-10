@@ -1,8 +1,10 @@
 import json
+import hashlib
+from sqlalchemy import text
 
 from flask import Blueprint, request, jsonify
 from ..models import EquiposIP, Centro, db, Armado, ArmadoCajaMovimiento, ActaEntrega, BodegaInventarioEquipo
-from ..socketio_ext import emit_armado_event
+from ..socketio_ext import emit_armado_event, emit_inventario_event
 from datetime import datetime
 
 equipos_bp = Blueprint('equipos', __name__)
@@ -81,6 +83,45 @@ def _serie_conflicto_ya_en_bodega(equipo_conflicto, numero_serie):
 
 def _normalizar_texto(valor):
     return str(valor or "").strip().lower()
+
+
+def _buscar_conflicto_serie(numero_serie, exclude_equipo_id=None):
+    serie = _normalizar_texto(numero_serie)
+    if not serie:
+        return None
+    query = EquiposIP.query.filter(db.func.lower(db.func.trim(EquiposIP.numero_serie)) == serie)
+    if exclude_equipo_id:
+        query = query.filter(EquiposIP.id_equipo != exclude_equipo_id)
+    for equipo in query.order_by(EquiposIP.id_equipo.desc()).all():
+        if not _serie_conflicto_ya_en_bodega(equipo, equipo.numero_serie):
+            return equipo
+    return None
+
+
+def _datos_serie_duplicada(numero_serie, conflicto):
+    centro = db.session.get(Centro, conflicto.centro_id)
+    nombre_centro = centro.nombre if centro else 'Centro sin identificar'
+    serie = str(numero_serie or '').strip()
+    return {
+        'duplicado': True, 'tipo': 'serie_duplicada', 'numero_serie': serie,
+        'error': f'La serie {serie} ya esta registrada en el centro {nombre_centro} ({conflicto.nombre}).',
+        'equipo': {'id_equipo': conflicto.id_equipo, 'nombre': conflicto.nombre, 'codigo': conflicto.codigo,
+                   'caja': conflicto.caja, 'centro_id': conflicto.centro_id, 'centro_nombre': nombre_centro,
+                   'cliente_nombre': centro.cliente.nombre if centro and centro.cliente else None},
+    }
+
+
+def _validar_serie_al_guardar(numero_serie, exclude_equipo_id=None):
+    serie = _normalizar_texto(numero_serie)
+    if not serie:
+        return None
+    if db.session.get_bind().dialect.name == 'postgresql':
+        # Serialize competing saves of the same serial without locking the whole table.
+        clave = int.from_bytes(hashlib.sha256(('serie-equipo:' + serie).encode()).digest()[:8], 'big', signed=True)
+        db.session.execute(text("SET LOCAL lock_timeout = '5s'"))
+        db.session.execute(text('SELECT pg_advisory_xact_lock(:clave)'), {'clave': clave})
+    conflicto = _buscar_conflicto_serie(numero_serie, exclude_equipo_id)
+    return _datos_serie_duplicada(numero_serie, conflicto) if conflicto else None
 
 
 def _buscar_inventario_bodega_por_serie_o_codigo(numero_serie=None, codigo=None):
@@ -172,22 +213,17 @@ def validar_serie_equipo():
     exclude_equipo_id = request.args.get('exclude_equipo_id', type=int)
     centro_id_actual = request.args.get('centro_id', type=int)
 
-    query = EquiposIP.query.filter(EquiposIP.numero_serie == numero_serie)
-    if exclude_equipo_id:
-        query = query.filter(EquiposIP.id_equipo != exclude_equipo_id)
-    if centro_id_actual:
-        query = query.filter(EquiposIP.centro_id != centro_id_actual)
-
-    conflictos = query.order_by(EquiposIP.id_equipo.desc()).all()
-    conflicto = None
-    for item in conflictos:
-        if _serie_conflicto_ya_en_bodega(item, numero_serie):
-            continue
-        conflicto = item
-        break
+    conflicto = _buscar_conflicto_serie(numero_serie, exclude_equipo_id)
 
     if not conflicto:
         item_bodega = _buscar_inventario_bodega_por_serie_o_codigo(numero_serie=numero_serie)
+        equipo_actual = db.session.get(EquiposIP, exclude_equipo_id) if exclude_equipo_id else None
+        reserva_propia = (equipo_actual and
+            (not centro_id_actual or equipo_actual.centro_id == centro_id_actual) and
+            _normalizar_texto(equipo_actual.numero_serie) == _normalizar_texto(numero_serie) and
+            item_bodega and _normalizar_texto(item_bodega.estado_asignacion) == 'asignado_armado')
+        if reserva_propia:
+            return jsonify({'duplicado': False}), 200
         if item_bodega and not _inventario_disponible_para_armado(item_bodega):
             return jsonify({
                 "duplicado": True,
@@ -203,19 +239,7 @@ def validar_serie_equipo():
             }), 200
         return jsonify({"duplicado": False}), 200
 
-    centro = Centro.query.get(conflicto.centro_id)
-    return jsonify({
-        "duplicado": True,
-        "numero_serie": numero_serie,
-        "equipo": {
-            "id_equipo": conflicto.id_equipo,
-            "nombre": conflicto.nombre,
-            "codigo": conflicto.codigo,
-            "caja": conflicto.caja,
-            "centro_id": conflicto.centro_id,
-            "centro_nombre": centro.nombre if centro else None
-        }
-    }), 200
+    return jsonify(_datos_serie_duplicada(numero_serie, conflicto)), 200
 
 # Crear equipo
 @equipos_bp.route('/', methods=['POST'])
@@ -225,6 +249,9 @@ def crear_equipo():
     if not centro:
         return jsonify({"error": "Centro no encontrado"}), 404
     try:
+        conflicto = _validar_serie_al_guardar(data.get('numero_serie'))
+        if conflicto:
+            return jsonify(conflicto), 409
         nuevo_equipo = EquiposIP(
             centro_id=data.get('centro_id'),
             nombre=data.get('nombre'),
@@ -241,9 +268,10 @@ def crear_equipo():
         db.session.add(nuevo_equipo)
         # registrar movimiento si hay armado asociado opcionalmente
         armado_id = data.get('armado_id')
+        inventario_reservado = None
         if armado_id:
             tocar_fecha_inicio(armado_id)
-            _reservar_inventario_para_armado(
+            inventario_reservado = _reservar_inventario_para_armado(
                 numero_serie=nuevo_equipo.numero_serie,
                 codigo=nuevo_equipo.codigo,
                 armado_id=armado_id,
@@ -260,6 +288,10 @@ def crear_equipo():
                 tecnico_id=data.get('caja_tecnico_id')
             ))
         db.session.commit()
+        if inventario_reservado:
+            emit_inventario_event('inventario_updated', {
+                'tipo': 'equipo_reservado_armado', 'id_bodega_equipo': inventario_reservado.id_bodega_equipo,
+            })
         # si registramos movimiento sin id_equipo, actualizar item_id
         if armado_id:
             mov = ArmadoCajaMovimiento.query.order_by(ArmadoCajaMovimiento.id_movimiento.desc()).first()
@@ -283,6 +315,11 @@ def actualizar_equipo(id_equipo):
     equipo = EquiposIP.query.get_or_404(id_equipo)
     data = request.json
     try:
+        serie_nueva = data.get('numero_serie', equipo.numero_serie)
+        if _normalizar_texto(serie_nueva) != _normalizar_texto(equipo.numero_serie):
+            conflicto = _validar_serie_al_guardar(serie_nueva, equipo.id_equipo)
+            if conflicto:
+                return jsonify(conflicto), 409
         equipo.ip = data.get('ip', equipo.ip)
         equipo.observacion = data.get('observacion', equipo.observacion)
         equipo.codigo = data.get('codigo', equipo.codigo)
@@ -296,10 +333,11 @@ def actualizar_equipo(id_equipo):
             equipo.observacion_registro = data.get('observacion_registro')
         # registrar movimiento si viene armado_id
         armado_id = data.get('armado_id')
+        inventario_reservado = None
         if armado_id:
             tocar_fecha_inicio(armado_id)
             centro_equipo = Centro.query.get(equipo.centro_id)
-            _reservar_inventario_para_armado(
+            inventario_reservado = _reservar_inventario_para_armado(
                 numero_serie=equipo.numero_serie,
                 codigo=equipo.codigo,
                 armado_id=armado_id,
@@ -316,6 +354,10 @@ def actualizar_equipo(id_equipo):
                 tecnico_id=equipo.caja_tecnico_id
             ))
         db.session.commit()
+        if inventario_reservado:
+            emit_inventario_event('inventario_updated', {
+                'tipo': 'equipo_reservado_armado', 'id_bodega_equipo': inventario_reservado.id_bodega_equipo,
+            })
         if armado_id:
             emit_armado_event("armado_updated", {
                 "armado_id": armado_id,

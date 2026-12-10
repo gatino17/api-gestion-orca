@@ -2,6 +2,8 @@ import importlib
 import sys
 import types
 import unittest
+import jwt
+from datetime import timedelta, timezone
 from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,6 +26,7 @@ class RevisionDisponiblesTest(unittest.TestCase):
     def setUpClass(cls):
         cls.app = Flask('revision_disponibles_tests')
         cls.app.config.update(TESTING=True, SQLALCHEMY_DATABASE_URI='sqlite:///:memory:', SQLALCHEMY_TRACK_MODIFICATIONS=False)
+        cls.app.config['SECRET_KEY'] = 'revision-regression-test-key'
         db.init_app(cls.app)
         cls.app.register_blueprint(routes.revision_equipos_blueprint, url_prefix='/revision')
 
@@ -32,6 +35,11 @@ class RevisionDisponiblesTest(unittest.TestCase):
         self.context.push()
         db.create_all()
         self.client = self.app.test_client()
+        usuario = models.User(name='Admin prueba', email='admin@example.test', password_hash='test', rol='admin')
+        db.session.add(usuario)
+        db.session.flush()
+        token = jwt.encode({'user_id': usuario.id, 'exp': datetime.now(timezone.utc) + timedelta(hours=1)}, self.app.config['SECRET_KEY'], algorithm='HS256')
+        self.client.environ_base['HTTP_AUTHORIZATION'] = f'Bearer {token}'
         self.orden = models.RevisionEquipoOrden(area='pc', estado='cerrado')
         db.session.add(self.orden)
         db.session.flush()
