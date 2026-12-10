@@ -5,6 +5,7 @@ import re
 from flask import Blueprint, jsonify, request
 
 from ..database import db
+from ..informes_campos import normalizar_boca_conexion, normalizar_trabajo_pendiente, normalizar_nombre_recepciona
 from ..models import Armado, ArmadoCajaMovimiento, CambioEquipoMantencion, Centro, EquiposIP, MantencionTerreno
 
 
@@ -188,6 +189,9 @@ def _serialize_mantencion(item):
         "medicion_fase_neutro": item.medicion_fase_neutro,
         "medicion_neutro_tierra": item.medicion_neutro_tierra,
         "hertz": item.hertz,
+        "boca_conexion_numero": item.boca_conexion_numero,
+        "boca_conexion_nombre": item.boca_conexion_nombre,
+        "trabajo_pendiente": item.trabajo_pendiente,
         "descripcion_trabajo": item.descripcion_trabajo,
         "evidencia_foto": item.evidencia_foto,
         "checklist_equipos": item.checklist_equipos,
@@ -268,6 +272,7 @@ def crear_mantencion_terreno():
         hertz = _validate_numeric_measure(data, "hertz")
         puntos_gps = _validate_gps_points(data.get("puntos_gps"))
         checklist_equipos = _normalize_checklist(data.get("checklist_equipos"))
+        boca_conexion = normalizar_boca_conexion(data)
 
         create_kwargs = dict(
             centro_id=centro_id,
@@ -283,7 +288,7 @@ def crear_mantencion_terreno():
             firma_tecnico_1=data.get("firma_tecnico_1"),
             tecnico_2=data.get("tecnico_2"),
             firma_tecnico_2=data.get("firma_tecnico_2"),
-            recepciona_nombre=data.get("recepciona_nombre"),
+            recepciona_nombre=normalizar_nombre_recepciona(data.get("recepciona_nombre")),
             recepciona_rut=data.get("recepciona_rut"),
             firma_recepciona=data.get("firma_recepciona"),
             puntos_gps=puntos_gps,
@@ -292,6 +297,8 @@ def crear_mantencion_terreno():
             medicion_neutro_tierra=medicion_neutro_tierra,
             hertz=hertz,
             descripcion_trabajo=data.get("descripcion_trabajo"),
+            trabajo_pendiente=normalizar_trabajo_pendiente(data.get('trabajo_pendiente')),
+            **boca_conexion,
             evidencia_foto=data.get("evidencia_foto"),
             checklist_equipos=checklist_equipos,
         )
@@ -332,6 +339,13 @@ def actualizar_mantencion_terreno(id_mantencion_terreno):
         item = MantencionTerreno.query.get(id_mantencion_terreno)
         if not item:
             return jsonify({"error": "Mantencion en terreno no encontrada"}), 404
+
+        if 'boca_conexion_numero' in data or 'boca_conexion_nombre' in data:
+            data.update(normalizar_boca_conexion(data, item))
+        if 'trabajo_pendiente' in data:
+            data['trabajo_pendiente'] = normalizar_trabajo_pendiente(data['trabajo_pendiente'])
+        if 'recepciona_nombre' in data:
+            data['recepciona_nombre'] = normalizar_nombre_recepciona(data['recepciona_nombre'])
 
         if "centro_id" in data and data.get("centro_id"):
             centro = Centro.query.get(data.get("centro_id"))
@@ -381,6 +395,9 @@ def actualizar_mantencion_terreno(id_mantencion_terreno):
             "medicion_neutro_tierra",
             "hertz",
             "descripcion_trabajo",
+            "boca_conexion_numero",
+            "boca_conexion_nombre",
+            "trabajo_pendiente",
             "evidencia_foto",
             "checklist_equipos",
         ]

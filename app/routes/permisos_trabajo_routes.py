@@ -5,6 +5,8 @@ import re
 from flask import Blueprint, jsonify, request
 
 from ..database import db
+from ..informes_campos import normalizar_boca_conexion as _normalizar_boca_conexion, normalizar_trabajo_pendiente as _normalizar_trabajo_pendiente
+from ..informes_campos import normalizar_nombre_recepciona
 from ..models import ActaEntrega, Centro, PermisoTrabajo
 from ..armado_seguimiento import notificar_cambio_informe, completar_termino_desde_informe
 
@@ -103,7 +105,10 @@ def _serialize_permiso(permiso):
         "medicion_fase_neutro": permiso.medicion_fase_neutro,
         "medicion_neutro_tierra": permiso.medicion_neutro_tierra,
         "hertz": permiso.hertz,
+        "boca_conexion_numero": permiso.boca_conexion_numero,
+        "boca_conexion_nombre": permiso.boca_conexion_nombre,
         "descripcion_trabajo": permiso.descripcion_trabajo,
+        "trabajo_pendiente": permiso.trabajo_pendiente,
         "empresa": cliente_nombre,
         "cliente": cliente_nombre,
         "centro": centro.nombre if centro else None,
@@ -214,6 +219,7 @@ def crear_permiso_trabajo():
         medicion_neutro_tierra = _validate_numeric_measure(data, "medicion_neutro_tierra")
         hertz = _validate_numeric_measure(data, "hertz")
         puntos_gps = _validate_gps_points(data.get("puntos_gps"))
+        boca_conexion = _normalizar_boca_conexion(data)
 
         permiso = PermisoTrabajo(
             centro_id=centro_id,
@@ -229,7 +235,7 @@ def crear_permiso_trabajo():
             tecnico_2=data.get("tecnico_2"),
             firma_tecnico_2=data.get("firma_tecnico_2"),
             firmas_tecnicos_adicionales=_normalize_firmas_adicionales(data.get("firmas_tecnicos_adicionales")),
-            recepciona_nombre=data.get("recepciona_nombre"),
+            recepciona_nombre=normalizar_nombre_recepciona(data.get("recepciona_nombre")),
             recepciona_rut=data.get("recepciona_rut"),
             firma_recepciona=data.get("firma_recepciona"),
             puntos_gps=puntos_gps,
@@ -238,6 +244,8 @@ def crear_permiso_trabajo():
             medicion_neutro_tierra=medicion_neutro_tierra,
             hertz=hertz,
             descripcion_trabajo=data.get("descripcion_trabajo"),
+            trabajo_pendiente=_normalizar_trabajo_pendiente(data.get('trabajo_pendiente')),
+            **boca_conexion,
         )
 
         # Si vienen datos desde mobile/web, sincronizamos tambien la ficha del centro.
@@ -275,6 +283,13 @@ def actualizar_permiso_trabajo(id_permiso_trabajo):
         permiso = PermisoTrabajo.query.get(id_permiso_trabajo)
         if not permiso:
             return jsonify({"error": "Permiso de trabajo no encontrado"}), 404
+
+        if 'boca_conexion_numero' in data or 'boca_conexion_nombre' in data:
+            data.update(_normalizar_boca_conexion(data, permiso))
+        if 'trabajo_pendiente' in data:
+            data['trabajo_pendiente'] = _normalizar_trabajo_pendiente(data['trabajo_pendiente'])
+        if 'recepciona_nombre' in data:
+            data['recepciona_nombre'] = normalizar_nombre_recepciona(data['recepciona_nombre'])
 
         armado_id_anterior = permiso.acta_entrega.armado_id if permiso.acta_entrega else None
 
@@ -331,6 +346,9 @@ def actualizar_permiso_trabajo(id_permiso_trabajo):
             "medicion_neutro_tierra",
             "hertz",
             "descripcion_trabajo",
+            "trabajo_pendiente",
+            "boca_conexion_numero",
+            "boca_conexion_nombre",
         ]:
             if campo in data:
                 if campo == "firmas_tecnicos_adicionales":

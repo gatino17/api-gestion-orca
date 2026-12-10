@@ -143,6 +143,63 @@ def _normalizar_busqueda(valor):
     return str(valor or "").strip().lower()
 
 
+def _revisiones_para_asignacion(items):
+    ids = [item.id_bodega_equipo for item in items]
+    series = {_normalizar_busqueda(item.numero_serie) for item in items} - {"", "-"}
+    if not ids:
+        return {}
+    revisiones = db.session.query(RevisionEquipoDetalle, RevisionEquipoOrden).join(
+        RevisionEquipoOrden, RevisionEquipoDetalle.revision_orden_id == RevisionEquipoOrden.id_revision_orden,
+    ).filter(
+        db.func.lower(db.func.trim(RevisionEquipoOrden.estado)) != "anulado",
+        or_(RevisionEquipoDetalle.bodega_equipo_id.in_(ids),
+            db.func.lower(db.func.trim(RevisionEquipoDetalle.numero_serie)).in_(series)),
+    ).order_by(RevisionEquipoOrden.id_revision_orden.desc(), RevisionEquipoDetalle.id_revision_detalle.desc()).all()
+    por_id, por_serie = {}, {}
+    for detalle, orden in revisiones:
+        if detalle.bodega_equipo_id:
+            por_id.setdefault(detalle.bodega_equipo_id, (detalle, orden))
+        serie = _normalizar_busqueda(detalle.numero_serie)
+        if serie and serie != "-":
+            por_serie.setdefault(serie, (detalle, orden))
+    resultado = {}
+    for item in items:
+        candidatos = [r for r in (por_id.get(item.id_bodega_equipo),
+                                  por_serie.get(_normalizar_busqueda(item.numero_serie))) if r]
+        if candidatos:
+            resultado[item.id_bodega_equipo] = max(candidatos, key=lambda r: (
+                r[1].id_revision_orden, r[0].id_revision_detalle))
+    return resultado
+
+
+def _disponibilidad_asignacion(item, revision=None):
+    area = revision[1].area if revision else None
+    def estado(clave, etiqueta, motivo):
+        return {"estado": clave, "etiqueta": etiqueta, "motivo": motivo,
+                "asignable": clave == "listo", "area": area,
+                "orden_id": revision[1].id_revision_orden if revision else None}
+
+    if _normalizar_busqueda(item.estado_asignacion or "en_bodega") != "en_bodega":
+        return estado("asignado", "Ya asignado", "El equipo esta asignado a otro proceso.")
+    ubicacion = _normalizar_busqueda(item.ubicacion or "Bodega central")
+    condicion = _normalizar_busqueda(item.estado_equipo)
+    if "baja" in ubicacion or "baja" in condicion:
+        return estado("no_disponible", "No disponible", "El equipo esta dado de baja.")
+    if revision:
+        detalle, orden = revision
+        if _normalizar_busqueda(orden.estado) != "cerrado":
+            return estado("en_revision", "En revision", "La revision del equipo aun no ha finalizado.")
+        if _normalizar_busqueda(detalle.resultado) != "operativo":
+            return estado("no_disponible", "No disponible", "La revision no tiene un resultado operativo.")
+        if not detalle.disponible_bodega:
+            return estado("por_entregar", "Por entregar a bodega", "Operativo; falta registrar la entrega desde Revision de equipos.")
+    if ubicacion != "bodega central":
+        return estado("no_disponible", "No disponible", "El equipo no esta en Bodega central.")
+    if condicion != "operativo":
+        return estado("no_disponible", "No disponible", "El equipo debe estar operativo antes de asignarlo.")
+    return estado("listo", "Listo para asignar", "Operativo y disponible en Bodega central.")
+
+
 def _duplicate_bodega_equipo_response(item: BodegaInventarioEquipo):
     ubicacion = item.ubicacion or "Bodega"
     equipo = item.equipo_nombre or "Equipo"
@@ -751,6 +808,19 @@ def listar_bodega_equipos():
         q = str(request.args.get('q', '')).strip().lower()
         rows = BodegaInventarioEquipo.query.order_by(BodegaInventarioEquipo.updated_at.desc(), BodegaInventarioEquipo.id_bodega_equipo.desc()).all()
         data = [_serialize_bodega_equipo(x) for x in rows]
+        if request.args.get('para_asignacion') == '1':
+            revisiones = _revisiones_para_asignacion(rows)
+            data = []
+            for item in rows:
+                disponibilidad = _disponibilidad_asignacion(item, revisiones.get(item.id_bodega_equipo))
+                if disponibilidad['estado'] == 'asignado':
+                    continue
+                ubicacion = _normalizar_busqueda(item.ubicacion or 'Bodega central')
+                if ubicacion != 'bodega central' and disponibilidad['estado'] not in ('en_revision', 'por_entregar'):
+                    continue
+                registro = _serialize_bodega_equipo(item)
+                registro['disponibilidad_asignacion'] = disponibilidad
+                data.append(registro)
         if q:
             data = [
                 x for x in data
@@ -939,10 +1009,14 @@ def eliminar_bodega_equipo(id_bodega_equipo):
 @inventarios_blueprint.route('/bodega_equipos/<int:id_bodega_equipo>/asignar_tecnico', methods=['POST'])
 def asignar_bodega_equipo_tecnico(id_bodega_equipo):
     data = request.get_json() or {}
-    item = BodegaInventarioEquipo.query.get(id_bodega_equipo)
+    item = BodegaInventarioEquipo.query.filter_by(id_bodega_equipo=id_bodega_equipo).with_for_update().first()
     if not item:
         return jsonify({"error": "Equipo no encontrado"}), 404
     try:
+        revision = _revisiones_para_asignacion([item]).get(item.id_bodega_equipo)
+        disponibilidad = _disponibilidad_asignacion(item, revision)
+        if not disponibilidad['asignable']:
+            return jsonify({"error": disponibilidad['motivo'], "disponibilidad_asignacion": disponibilidad}), 409
         tecnico_id = data.get("tecnico_id")
         if tecnico_id in (None, "", 0, "0"):
             return jsonify({"error": "tecnico_id es obligatorio"}), 400

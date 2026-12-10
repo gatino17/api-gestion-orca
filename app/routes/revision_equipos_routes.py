@@ -1,7 +1,8 @@
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 
 import jwt
+from sqlalchemy import func, or_
 from flask import Blueprint, current_app, jsonify, request
 
 from ..database import db
@@ -48,7 +49,27 @@ def _usuario_actual():
     return None
 
 
+def _fecha_ingreso_bodega(d: RevisionEquipoDetalle):
+    retiro_equipo = d.retiro_equipo.retiro if d.retiro_equipo else None
+    retiro_orden = d.orden.retiro if d.orden else None
+    bodega = d.bodega_equipo
+    candidatos = [
+        (retiro_equipo.fecha_recepcion_bodega if retiro_equipo else None, 'recepcion_retiro'),
+        (retiro_orden.fecha_recepcion_bodega if retiro_orden else None, 'recepcion_retiro'),
+        (bodega.fecha_ingreso if bodega else None, 'ingreso_inventario'),
+        (bodega.created_at if bodega else None, 'registro_inventario'),
+    ]
+    for fecha, origen in candidatos:
+        if fecha is None:
+            continue
+        if isinstance(fecha, datetime):
+            fecha = fecha.replace(tzinfo=timezone.utc) if fecha.tzinfo is None else fecha.astimezone(timezone.utc)
+        return fecha.isoformat().replace('+00:00', 'Z'), origen
+    return None, None
+
+
 def _serialize_detalle(d: RevisionEquipoDetalle):
+    fecha_ingreso, origen_ingreso = _fecha_ingreso_bodega(d)
     return {
         "id_revision_detalle": d.id_revision_detalle,
         "revision_orden_id": d.revision_orden_id,
@@ -57,6 +78,9 @@ def _serialize_detalle(d: RevisionEquipoDetalle):
         "equipo_nombre": d.equipo_nombre,
         "numero_serie": d.numero_serie,
         "codigo": d.codigo,
+        "estado_asignacion": d.bodega_equipo.estado_asignacion if d.bodega_equipo else None,
+        "fecha_ingreso_bodega": fecha_ingreso,
+        "fecha_ingreso_bodega_origen": origen_ingreso,
         "checklist_ok": bool(d.checklist_ok),
         "diagnostico": d.diagnostico,
         "resultado": d.resultado,
@@ -404,18 +428,50 @@ def eliminar_orden(id_orden):
 
 
 @revision_equipos_blueprint.route("/ordenes/<int:id_orden>/devolver_operativos_bodega", methods=["POST"])
+@revision_equipos_blueprint.route("/ordenes/<int:id_orden>/entregar_disponibles", methods=["POST"])
 def devolver_operativos_bodega(id_orden):
     data = request.get_json() or {}
     try:
-        orden = RevisionEquipoOrden.query.get(id_orden)
+        orden = RevisionEquipoOrden.query.filter_by(id_revision_orden=id_orden).with_for_update().first()
         if not orden:
             return jsonify({"error": "Orden no encontrada"}), 404
+
+        seleccion = data.get('detalle_ids')
+        entrega_individual = request.path.endswith('/entregar_disponibles')
+        if entrega_individual and seleccion is None:
+            return jsonify({'error': 'Selecciona los equipos que se entregaran.'}), 400
+        detalles = list(orden.detalles or [])
+        if seleccion is not None:
+            if not isinstance(seleccion, list) or not seleccion or any(type(valor) is not int or valor < 1 for valor in seleccion):
+                return jsonify({'error': 'detalle_ids debe ser una lista de identificadores validos.'}), 400
+            ids = set(seleccion)
+            detalles = [detalle for detalle in detalles if detalle.id_revision_detalle in ids]
+            if len(detalles) != len(ids):
+                return jsonify({'error': 'Los equipos seleccionados no pertenecen a esta orden.'}), 400
+            if orden.estado != 'cerrado':
+                return jsonify({'error': 'La revision debe estar finalizada antes de entregar equipos.'}), 409
+            for detalle in detalles:
+                if detalle.disponible_bodega or detalle.resultado != 'operativo':
+                    return jsonify({'error': 'El equipo ya fue entregado o no esta operativo.'}), 409
+                if detalle.bodega_equipo and detalle.bodega_equipo.estado_asignacion not in (None, '', 'en_bodega'):
+                    return jsonify({'error': 'El equipo esta asignado a otro proceso y no esta disponible.'}), 409
+                coincidencias = []
+                if detalle.bodega_equipo_id:
+                    coincidencias.append(RevisionEquipoDetalle.bodega_equipo_id == detalle.bodega_equipo_id)
+                if detalle.retiro_equipo_id:
+                    coincidencias.append(RevisionEquipoDetalle.retiro_equipo_id == detalle.retiro_equipo_id)
+                if (detalle.numero_serie or '').strip():
+                    coincidencias.append(func.lower(func.trim(RevisionEquipoDetalle.numero_serie)) == detalle.numero_serie.strip().lower())
+                if coincidencias and RevisionEquipoDetalle.query.filter(
+                    RevisionEquipoDetalle.revision_orden_id > id_orden, or_(*coincidencias)
+                ).first():
+                    return jsonify({'error': 'El equipo tiene una revision posterior. Actualiza la lista.'}), 409
 
         usuario = _usuario_actual()
         observacion = data.get("observacion")
         actualizados = 0
         ya_devueltos = 0
-        for d in (orden.detalles or []):
+        for d in detalles:
             resultado = str(d.resultado or "").strip().lower()
             if resultado in {"operativo", "no_operativo", "no_reparable"}:
                 if d.disponible_bodega:
@@ -456,7 +512,7 @@ def devolver_operativos_bodega(id_orden):
         if devolucion_completa and str(orden.estado or "").lower() != "cerrado":
             orden.estado = "cerrado"
             orden.fecha_cierre = orden.fecha_cierre or datetime.utcnow()
-        elif not devolucion_completa:
+        elif not devolucion_completa and seleccion is None:
             orden.estado = "diagnosticado"
 
         db.session.commit()

@@ -28,6 +28,7 @@ routes = importlib.import_module(NAMESPACE + '.routes.armados_routes')
 actividades_routes = importlib.import_module(NAMESPACE + '.routes.actividades_routes')
 actas_routes = importlib.import_module(NAMESPACE + '.routes.actas_entrega_routes')
 permisos_routes = importlib.import_module(NAMESPACE + '.routes.permisos_trabajo_routes')
+mantenciones_routes = importlib.import_module(NAMESPACE + '.routes.mantenciones_terreno_routes')
 service = importlib.import_module(NAMESPACE + '.armado_seguimiento')
 TODAY = date(2026, 10, 20)
 
@@ -177,6 +178,7 @@ class SeguimientoRoutesTest(unittest.TestCase):
         cls.app.register_blueprint(actividades_routes.actividades_blueprint, url_prefix='/actividades')
         cls.app.register_blueprint(actas_routes.actas_entrega_blueprint, url_prefix='/actas')
         cls.app.register_blueprint(permisos_routes.permisos_trabajo_blueprint, url_prefix='/permisos')
+        cls.app.register_blueprint(mantenciones_routes.mantenciones_terreno_blueprint, url_prefix='/mantenciones')
 
     def setUp(self):
         self.context = self.app.app_context()
@@ -784,6 +786,260 @@ class SeguimientoRoutesTest(unittest.TestCase):
         tracking = self.client.get('/armados/').get_json()[0]['seguimiento']
         self.assertEqual(tracking['asignacion_instalacion']['actividad_id'], result.get_json()['id_actividad'])
         self.assertEqual(self.client.put(path, json={'estado': 'En progreso'}).status_code, 400)
+
+    def crear_permiso_boca(self, **cambios):
+        return self.client.post('/permisos/', json={
+            'centro_id': 1, 'fecha_ingreso': '2026-10-20',
+            'boca_conexion_numero': '01', 'boca_conexion_nombre': 'Switch principal', **cambios,
+        })
+
+    def crear_mantencion_campos(self, **cambios):
+        return self.client.post('/mantenciones/', json={
+            'centro_id': 1, 'fecha_ingreso': '2026-10-20',
+            'boca_conexion_numero': '01', 'boca_conexion_nombre': 'Switch principal',
+            'trabajo_pendiente': 'Cambiar cable', **cambios,
+        })
+
+    def test_recepciona_nombre_admite_letras_tildes_y_no_modifica_rut(self):
+        for crear, clave in [(self.crear_permiso_boca, 'permiso'), (self.crear_mantencion_campos, 'mantencion')]:
+            with self.subTest(tipo=clave):
+                response = crear(recepciona_nombre='  Jose\u0301 Mun\u0303oz  ', recepciona_rut='12345678-9')
+                self.assertEqual(response.status_code, 201, response.get_json())
+                registro = response.get_json()[clave]
+                self.assertEqual(registro['recepciona_nombre'], 'Jos\u00e9 Mu\u00f1oz')
+                self.assertEqual(registro['recepciona_rut'], '12345678-9')
+
+    def test_recepciona_nombre_rechaza_numeros_simbolos_y_tipos_invalidos(self):
+        for crear in [self.crear_permiso_boca, self.crear_mantencion_campos]:
+            for nombre in ['123', 'Ana 123', 'Ana@Perez', 'Ana\nPerez', 'Ana\u0661 Perez', 123, True, {}, []]:
+                with self.subTest(tipo=crear.__name__, nombre=nombre):
+                    response = crear(recepciona_nombre=nombre)
+                    self.assertEqual(response.status_code, 400, response.get_json())
+        self.assertEqual(models.PermisoTrabajo.query.count(), 0)
+        self.assertEqual(models.MantencionTerreno.query.count(), 0)
+
+    def test_recepciona_nombre_opcional_en_permisos_e_informes_anteriores(self):
+        for crear, clave in [(self.crear_permiso_boca, 'permiso'), (self.crear_mantencion_campos, 'mantencion')]:
+            for nombre in [None, '', '   ']:
+                response = crear(recepciona_nombre=nombre)
+                self.assertEqual(response.status_code, 201)
+                self.assertIsNone(response.get_json()[clave]['recepciona_nombre'])
+
+    def test_recepciona_nombre_edicion_invalida_no_modifica_registro(self):
+        for crear, clave, ruta, id_campo in [
+            (self.crear_permiso_boca, 'permiso', '/permisos/', 'id_permiso_trabajo'),
+            (self.crear_mantencion_campos, 'mantencion', '/mantenciones/', 'id_mantencion_terreno'),
+        ]:
+            registro = crear(recepciona_nombre='Ana Perez').get_json()[clave]
+            path = ruta + str(registro[id_campo])
+            response = self.client.put(path, json={'recepciona_nombre': 'Ana 123', 'descripcion_trabajo': 'No guardar'})
+            self.assertEqual(response.status_code, 400)
+            guardado = self.client.get(ruta).get_json()[0]
+            self.assertEqual(guardado['recepciona_nombre'], 'Ana Perez')
+            self.assertIsNone(guardado['descripcion_trabajo'])
+            response = self.client.put(path, json={'recepciona_nombre': '  Maria Perez  '})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.get_json()[clave]['recepciona_nombre'], 'Maria Perez')
+
+    def test_recepciona_cliente_anterior_no_valida_ni_modifica_nombres_omitidos(self):
+        for modelo, ruta, id_campo in [
+            (models.PermisoTrabajo, '/permisos/', 'id_permiso_trabajo'),
+            (models.MantencionTerreno, '/mantenciones/', 'id_mantencion_terreno'),
+        ]:
+            registro = modelo(centro_id=1, fecha_ingreso=date(2026, 10, 20), recepciona_nombre='Registro anterior 1')
+            db.session.add(registro)
+            db.session.commit()
+            response = self.client.put(ruta + str(getattr(registro, id_campo)), json={'descripcion_trabajo': 'Actualizada'})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(self.client.get(ruta).get_json()[0]['recepciona_nombre'], 'Registro anterior 1')
+
+    def test_mantencion_campos_crear_listar_y_editar(self):
+        response = self.crear_mantencion_campos(boca_conexion_numero=' 01 ', trabajo_pendiente='  Cambiar cable\nRevisar switch  ')
+        self.assertEqual(response.status_code, 201, response.get_json())
+        informe = response.get_json()['mantencion']
+        self.assertEqual(informe['boca_conexion_numero'], '01')
+        self.assertEqual(informe['boca_conexion_nombre'], 'Switch principal')
+        self.assertEqual(informe['trabajo_pendiente'], 'Cambiar cable\nRevisar switch')
+        listado = self.client.get('/mantenciones/?centro_id=1').get_json()
+        self.assertEqual(listado[0]['trabajo_pendiente'], informe['trabajo_pendiente'])
+        response = self.client.put('/mantenciones/' + str(informe['id_mantencion_terreno']), json={
+            'boca_conexion_nombre': 'Router principal', 'trabajo_pendiente': '  Entregar equipo  ',
+        })
+        self.assertEqual(response.status_code, 200)
+        actualizado = response.get_json()['mantencion']
+        self.assertEqual(actualizado['boca_conexion_numero'], '01')
+        self.assertEqual(actualizado['boca_conexion_nombre'], 'Router principal')
+        self.assertEqual(actualizado['trabajo_pendiente'], 'Entregar equipo')
+
+    def test_mantencion_cliente_anterior_preserva_campos_y_puede_quitarlos(self):
+        informe = self.crear_mantencion_campos().get_json()['mantencion']
+        path = '/mantenciones/' + str(informe['id_mantencion_terreno'])
+        response = self.client.put(path, json={'descripcion_trabajo': 'Actualizada'})
+        self.assertEqual(response.status_code, 200)
+        for campo in ['boca_conexion_numero', 'boca_conexion_nombre', 'trabajo_pendiente']:
+            self.assertEqual(response.get_json()['mantencion'][campo], informe[campo])
+        response = self.client.put(path, json={
+            'boca_conexion_numero': None, 'boca_conexion_nombre': '', 'trabajo_pendiente': '   ',
+        })
+        self.assertEqual(response.status_code, 200)
+        for campo in ['boca_conexion_numero', 'boca_conexion_nombre', 'trabajo_pendiente']:
+            self.assertIsNone(response.get_json()['mantencion'][campo])
+
+    def test_mantencion_campos_opcionales_sin_modificar_instalacion_ni_actividad(self):
+        permiso = self.crear_permiso_boca(trabajo_pendiente='Pendiente de instalacion').get_json()['permiso']
+        estado = self.actividad.estado
+        response = self.client.post('/mantenciones/', json={'centro_id': 1, 'fecha_ingreso': '2026-10-20'})
+        self.assertEqual(response.status_code, 201)
+        for campo in ['boca_conexion_numero', 'boca_conexion_nombre', 'trabajo_pendiente']:
+            self.assertIsNone(response.get_json()['mantencion'][campo])
+        self.assertEqual(self.actividad.estado, estado)
+        self.assertEqual(self.client.get('/permisos/').get_json()[0]['trabajo_pendiente'], permiso['trabajo_pendiente'])
+
+    def test_mantencion_rechaza_campos_invalidos_sin_crear_registros(self):
+        for cambios in [
+            {'boca_conexion_numero': ''}, {'boca_conexion_nombre': None},
+            {'boca_conexion_numero': '-1'}, {'boca_conexion_numero': True},
+            {'boca_conexion_numero': '9' * 21}, {'boca_conexion_nombre': 'x' * 151},
+            {'boca_conexion_nombre': {}}, {'trabajo_pendiente': []}, {'trabajo_pendiente': 'x' * 5001},
+        ]:
+            with self.subTest(cambios=cambios):
+                response = self.crear_mantencion_campos(**cambios)
+                self.assertEqual(response.status_code, 400, response.get_json())
+        self.assertEqual(models.MantencionTerreno.query.count(), 0)
+
+    def test_mantencion_edicion_invalida_no_modifica_campos(self):
+        informe = self.crear_mantencion_campos().get_json()['mantencion']
+        path = '/mantenciones/' + str(informe['id_mantencion_terreno'])
+        for cambios in [{'boca_conexion_numero': ''}, {'trabajo_pendiente': {}}]:
+            response = self.client.put(path, json={**cambios, 'descripcion_trabajo': 'No guardar'})
+            self.assertEqual(response.status_code, 400)
+        guardado = self.client.get('/mantenciones/').get_json()[0]
+        self.assertEqual(guardado['boca_conexion_numero'], '01')
+        self.assertEqual(guardado['trabajo_pendiente'], 'Cambiar cable')
+        self.assertIsNone(guardado['descripcion_trabajo'])
+
+    def test_mantencion_admite_cero_y_limites(self):
+        response = self.crear_mantencion_campos(boca_conexion_numero=0, trabajo_pendiente='x' * 5000)
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.get_json()['mantencion']['boca_conexion_numero'], '0')
+        self.assertEqual(self.crear_mantencion_campos(boca_conexion_numero='9' * 20, boca_conexion_nombre='x' * 150).status_code, 201)
+
+    def test_permiso_pendiente_crear_listar_y_editar(self):
+        response = self.crear_permiso_boca(trabajo_pendiente='  Falta reemplazar cable.\nRevisar switch.  ')
+        self.assertEqual(response.status_code, 201, response.get_json())
+        permiso = response.get_json()['permiso']
+        self.assertEqual(permiso['trabajo_pendiente'], 'Falta reemplazar cable.\nRevisar switch.')
+        self.assertEqual(self.client.get('/permisos/?centro_id=1').get_json()[0]['trabajo_pendiente'], permiso['trabajo_pendiente'])
+        path = '/permisos/' + str(permiso['id_permiso_trabajo'])
+        response = self.client.put(path, json={'trabajo_pendiente': '  Falta entregar material.  '})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()['permiso']['trabajo_pendiente'], 'Falta entregar material.')
+
+    def test_permiso_pendiente_cliente_anterior_no_borra_y_puede_quitarse(self):
+        permiso = self.crear_permiso_boca(trabajo_pendiente='Cambiar cable').get_json()['permiso']
+        path = '/permisos/' + str(permiso['id_permiso_trabajo'])
+        response = self.client.put(path, json={'descripcion_trabajo': 'Descripcion actualizada'})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()['permiso']['trabajo_pendiente'], 'Cambiar cable')
+        for valor in [None, '', '   ']:
+            with self.subTest(valor=valor):
+                response = self.client.put(path, json={'trabajo_pendiente': valor})
+                self.assertEqual(response.status_code, 200)
+                self.assertIsNone(response.get_json()['permiso']['trabajo_pendiente'])
+
+    def test_permiso_pendiente_opcional_no_modifica_actividad(self):
+        estado_anterior = self.actividad.estado
+        response = self.crear_permiso_boca()
+        self.assertEqual(response.status_code, 201)
+        self.assertIsNone(response.get_json()['permiso']['trabajo_pendiente'])
+        response = self.crear_permiso_boca(trabajo_pendiente='Falta un equipo')
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(self.actividad.estado, estado_anterior)
+        self.assertEqual(self.armado.estado, 'finalizado')
+
+    def test_permiso_pendiente_rechaza_tipos_invalidos_y_limite(self):
+        for valor in [True, 123, {}, [], 'x' * 5001]:
+            with self.subTest(tipo=type(valor).__name__):
+                response = self.crear_permiso_boca(trabajo_pendiente=valor)
+                self.assertEqual(response.status_code, 400, response.get_json())
+        self.assertEqual(models.PermisoTrabajo.query.count(), 0)
+        self.assertEqual(self.crear_permiso_boca(trabajo_pendiente='x' * 5000).status_code, 201)
+
+    def test_permiso_pendiente_edicion_invalida_no_modifica_datos(self):
+        permiso = self.crear_permiso_boca(trabajo_pendiente='Cambiar cable').get_json()['permiso']
+        response = self.client.put('/permisos/' + str(permiso['id_permiso_trabajo']), json={
+            'trabajo_pendiente': {}, 'descripcion_trabajo': 'No guardar',
+        })
+        self.assertEqual(response.status_code, 400)
+        guardado = self.client.get('/permisos/').get_json()[0]
+        self.assertEqual(guardado['trabajo_pendiente'], 'Cambiar cable')
+        self.assertIsNone(guardado['descripcion_trabajo'])
+
+    def test_permiso_boca_crear_y_listar_conserva_numero_y_nombre(self):
+        response = self.crear_permiso_boca(boca_conexion_numero=' 01 ', boca_conexion_nombre=' Switch principal ')
+        self.assertEqual(response.status_code, 201, response.get_json())
+        permiso = response.get_json()['permiso']
+        self.assertEqual(permiso['boca_conexion_numero'], '01')
+        self.assertEqual(permiso['boca_conexion_nombre'], 'Switch principal')
+        listado = self.client.get('/permisos/?centro_id=1').get_json()
+        self.assertEqual(listado[0]['boca_conexion_numero'], '01')
+        self.assertEqual(listado[0]['boca_conexion_nombre'], 'Switch principal')
+
+    def test_permiso_boca_edicion_parcial_y_cliente_anterior_no_borran_datos(self):
+        permiso = self.crear_permiso_boca().get_json()['permiso']
+        path = '/permisos/' + str(permiso['id_permiso_trabajo'])
+        response = self.client.put(path, json={'descripcion_trabajo': 'Nueva descripcion'})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()['permiso']['boca_conexion_numero'], '01')
+        response = self.client.put(path, json={'boca_conexion_nombre': 'Router principal'})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()['permiso']['boca_conexion_numero'], '01')
+        self.assertEqual(response.get_json()['permiso']['boca_conexion_nombre'], 'Router principal')
+
+    def test_permiso_boca_puede_quitarse_sin_borrar_el_permiso(self):
+        permiso = self.crear_permiso_boca().get_json()['permiso']
+        response = self.client.put('/permisos/' + str(permiso['id_permiso_trabajo']), json={
+            'boca_conexion_numero': None, 'boca_conexion_nombre': None,
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(response.get_json()['permiso']['boca_conexion_numero'])
+        self.assertIsNone(response.get_json()['permiso']['boca_conexion_nombre'])
+        self.assertEqual(models.PermisoTrabajo.query.count(), 1)
+
+    def test_permiso_boca_no_obliga_a_completar_permisos_anteriores(self):
+        response = self.client.post('/permisos/', json={'centro_id': 1, 'fecha_ingreso': '2026-10-20'})
+        self.assertEqual(response.status_code, 201)
+        self.assertIsNone(response.get_json()['permiso']['boca_conexion_numero'])
+        self.assertIsNone(response.get_json()['permiso']['boca_conexion_nombre'])
+
+    def test_permiso_boca_rechaza_datos_incompletos_o_invalidos(self):
+        for cambios in [
+            {'boca_conexion_numero': ''}, {'boca_conexion_nombre': None},
+            {'boca_conexion_numero': '-1'}, {'boca_conexion_numero': '1.5'},
+            {'boca_conexion_numero': 'x'}, {'boca_conexion_numero': '1' * 21},
+            {'boca_conexion_nombre': 'x' * 151}, {'boca_conexion_nombre': {}},
+            {'boca_conexion_numero': True},
+        ]:
+            with self.subTest(cambios=cambios):
+                response = self.crear_permiso_boca(**cambios)
+                self.assertEqual(response.status_code, 400, response.get_json())
+        self.assertEqual(models.PermisoTrabajo.query.count(), 0)
+
+    def test_permiso_boca_edicion_invalida_no_modifica_el_registro(self):
+        permiso = self.crear_permiso_boca().get_json()['permiso']
+        path = '/permisos/' + str(permiso['id_permiso_trabajo'])
+        response = self.client.put(path, json={'boca_conexion_numero': '', 'descripcion_trabajo': 'No guardar'})
+        self.assertEqual(response.status_code, 400)
+        guardado = self.client.get('/permisos/').get_json()[0]
+        self.assertEqual(guardado['boca_conexion_numero'], '01')
+        self.assertIsNone(guardado['descripcion_trabajo'])
+
+    def test_permiso_boca_admite_cero_y_limites_de_longitud(self):
+        response = self.crear_permiso_boca(boca_conexion_numero=0, boca_conexion_nombre='Router')
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.get_json()['permiso']['boca_conexion_numero'], '0')
+        response = self.crear_permiso_boca(boca_conexion_numero='9' * 20, boca_conexion_nombre='x' * 150)
+        self.assertEqual(response.status_code, 201)
 
     def test_calendar_cancel_preserves_history_dates_installers_and_armado(self):
         actividad_id = self.actividad.id_actividad
