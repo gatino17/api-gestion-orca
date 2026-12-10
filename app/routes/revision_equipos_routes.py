@@ -4,11 +4,18 @@ import unicodedata
 
 import jwt
 from sqlalchemy import func, or_
+from sqlalchemy.orm import joinedload, selectinload
+from sqlalchemy.exc import IntegrityError
 from flask import Blueprint, current_app, g, jsonify, request
 
 from ..database import db
 from ..socketio_ext import emit_inventario_event
+from ..reservas_equipos import (reserva_activa, serializar_reserva, normalizar_serie,
+                               invalidar_reservas, bloquear_serie_reserva)
 from ..models import (
+    Actividad,
+    Armado,
+    ArmadoParticipacion,
     BodegaInventarioEquipo,
     Centro,
     RetiroTerreno,
@@ -16,6 +23,8 @@ from ..models import (
     RevisionEquipoDetalle,
     RevisionEquipoEvento,
     RevisionEquipoOrden,
+    ReservaEquipoTrabajo,
+    Soporte,
     User,
 )
 
@@ -152,6 +161,7 @@ def _serialize_detalle(d: RevisionEquipoDetalle, detalles_superados=None):
         "diagnostico": d.diagnostico,
         "resultado": d.resultado,
         "disponible_bodega": bool(d.disponible_bodega),
+        "reserva": serializar_reserva(reserva_activa(d.bodega_equipo_id, d.retiro_equipo_id, d.numero_serie, d.id_revision_detalle)),
         "tiene_revision_posterior": d.id_revision_detalle in (detalles_superados or set()),
         "fecha_disponible_bodega": d.fecha_disponible_bodega.isoformat() if d.fecha_disponible_bodega else None,
         "updated_at": d.updated_at.isoformat() if d.updated_at else None,
@@ -218,6 +228,184 @@ def _serialize_orden(o: RevisionEquipoOrden, include_detalles=True, detalles_sup
             for ev in sorted((o.eventos or []), key=lambda x: x.created_at or datetime.min, reverse=True)
         ] if include_detalles else [],
     }
+
+
+def _reserva_detalle(detalle):
+    return reserva_activa(detalle.bodega_equipo_id, detalle.retiro_equipo_id, detalle.numero_serie, detalle.id_revision_detalle)
+
+
+@revision_equipos_blueprint.route('/ordenes/<int:id_orden>/detalles/<int:id_detalle>/reserva', methods=['POST'])
+def reservar_equipo_trabajo(id_orden, id_detalle):
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or data.get('tipo') not in ('armado', 'mantencion') or type(data.get('destino_id')) is not int or data['destino_id'] < 1:
+        return jsonify({'error': 'Selecciona un tipo de trabajo y un destino valido.'}), 400
+    try:
+        orden = _consulta_ordenes().filter_by(id_revision_orden=id_orden).first()
+        detalle = next((d for d in orden.detalles if d.id_revision_detalle == id_detalle), None) if orden else None
+        if not detalle:
+            return jsonify({'error': 'Equipo de revision no encontrado.'}), 404
+        serie_inicial = normalizar_serie(detalle.numero_serie)
+        bloquear_serie_reserva(detalle.numero_serie)
+        orden = _consulta_ordenes().filter_by(id_revision_orden=id_orden).populate_existing().with_for_update().first()
+        db.session.refresh(detalle)
+        if normalizar_serie(detalle.numero_serie) != serie_inicial:
+            return jsonify({'error': 'La serie del equipo cambio. Actualiza la lista antes de reservar.'}), 409
+        if detalle.bodega_equipo_id:
+            equipo = BodegaInventarioEquipo.query.filter_by(id_bodega_equipo=detalle.bodega_equipo_id).populate_existing().with_for_update().first()
+            if not equipo or (equipo.estado_asignacion or 'en_bodega') != 'en_bodega' or 'baja' in (equipo.estado_equipo or '').lower():
+                return jsonify({'error': 'El equipo ya no esta disponible para reservar.'}), 409
+        if orden.estado != 'cerrado' or detalle.resultado != 'operativo' or detalle.disponible_bodega:
+            return jsonify({'error': 'Solo puedes reservar equipos operativos, con revision finalizada y aun en el departamento.'}), 409
+        if detalle.id_revision_detalle in _detalles_con_revision_posterior():
+            return jsonify({'error': 'El equipo tiene una revision posterior. Actualiza la lista.'}), 409
+        existente = _reserva_detalle(detalle)
+        if existente:
+            return jsonify({'error': 'El equipo ya esta reservado para otro trabajo.', 'reserva': serializar_reserva(existente)}), 409
+        modelo = Armado if data['tipo'] == 'armado' else Soporte
+        destino = modelo.query.filter_by(**({'id_armado': data['destino_id']} if modelo is Armado else {'id_soporte': data['destino_id']})).with_for_update().first()
+        if not destino:
+            return jsonify({'error': 'El trabajo seleccionado ya no existe.'}), 404
+        estado = (destino.estado or '').strip().lower()
+        abierto = estado in {'pendiente', 'en_proceso', 'prefinalizado'} if modelo is Armado else (
+            (destino.tipo or '').strip().lower() == 'terreno' and estado in {'pendiente', 'en_proceso', 'en proceso', 'en_seguimiento', 'en seguimiento'})
+        if not abierto:
+            return jsonify({'error': 'El trabajo ya no esta abierto. Selecciona otro destino.'}), 409
+        centro = destino.centro
+        usuario = _usuario_actual()
+        reserva = ReservaEquipoTrabajo(revision_detalle_id=id_detalle, bodega_equipo_id=detalle.bodega_equipo_id,
+            retiro_equipo_id=detalle.retiro_equipo_id, serie_normalizada=normalizar_serie(detalle.numero_serie),
+            equipo_nombre=detalle.equipo_nombre, tipo=data['tipo'], destino_numero=data['destino_id'],
+            armado_id=data['destino_id'] if modelo is Armado else None,
+            soporte_id=data['destino_id'] if modelo is Soporte else None,
+            centro_nombre=centro.nombre if centro else 'Centro sin registro',
+            cliente_nombre=centro.cliente.nombre if centro and centro.cliente else None,
+            creado_por_id=usuario.id, creado_por_nombre=usuario.name)
+        db.session.add(reserva)
+        db.session.add(RevisionEquipoEvento(revision_orden_id=id_orden, revision_detalle_id=id_detalle,
+            evento='equipo_reservado', observacion=f"{data['tipo']} #{data['destino_id']} / {reserva.centro_nombre}",
+            user_id=usuario.id, user_nombre=usuario.name))
+        db.session.commit()
+        invalidar_reservas()
+        emit_inventario_event('revision_updated', _evento_revision(orden, 'equipo_reservado'))
+        emit_inventario_event('inventario_updated', {'tipo': 'equipo_reservado_trabajo', 'id_bodega_equipo': detalle.bodega_equipo_id})
+        return jsonify({'message': 'Equipo reservado. No se ha registrado una entrega fisica.', 'reserva': serializar_reserva(reserva)}), 201
+    except IntegrityError:
+        db.session.rollback()
+        return jsonify({'error': 'El equipo acaba de ser reservado por otra persona. Actualiza la lista.'}), 409
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception('No se pudo reservar equipo de revision')
+        return jsonify({'error': 'No se pudo guardar la reserva.'}), 500
+
+
+@revision_equipos_blueprint.route('/reservas/<int:id_reserva>/cancelar', methods=['POST'])
+def cancelar_reserva_equipo(id_reserva):
+    data = request.get_json(silent=True)
+    motivo = str(data.get('motivo') or '').strip() if isinstance(data, dict) else ''
+    if not motivo or len(motivo) > 1000:
+        return jsonify({'error': 'Indica el motivo de cancelacion (maximo 1000 caracteres).'}), 400
+    try:
+        reserva = db.session.get(ReservaEquipoTrabajo, id_reserva)
+        detalle = db.session.get(RevisionEquipoDetalle, reserva.revision_detalle_id) if reserva else None
+        orden = _consulta_ordenes().filter_by(id_revision_orden=detalle.revision_orden_id).first() if detalle else None
+        if not orden:
+            return jsonify({'error': 'Reserva no encontrada.'}), 404
+        bloquear_serie_reserva(reserva.serie_normalizada)
+        reserva = ReservaEquipoTrabajo.query.filter_by(id_reserva=id_reserva).populate_existing().with_for_update().first()
+        if reserva.estado != 'reservado':
+            return jsonify({'error': 'La reserva ya fue cancelada.'}), 409
+        usuario = _usuario_actual()
+        reserva.estado = 'cancelado'
+        reserva.fecha_cancelacion = datetime.utcnow()
+        reserva.motivo_cancelacion = motivo
+        reserva.cancelado_por_nombre = usuario.name
+        db.session.add(RevisionEquipoEvento(revision_orden_id=orden.id_revision_orden,
+            revision_detalle_id=detalle.id_revision_detalle, evento='reserva_cancelada',
+            observacion=f'{reserva.tipo} #{reserva.destino_numero} / {motivo}', user_id=usuario.id, user_nombre=usuario.name))
+        db.session.commit()
+        invalidar_reservas()
+        emit_inventario_event('revision_updated', _evento_revision(orden, 'reserva_cancelada'))
+        emit_inventario_event('inventario_updated', {'tipo': 'reserva_cancelada', 'id_bodega_equipo': detalle.bodega_equipo_id})
+        return jsonify({'message': 'Reserva cancelada. La ubicacion fisica no cambia.'}), 200
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception('No se pudo cancelar la reserva')
+        return jsonify({'error': 'No se pudo cancelar la reserva.'}), 500
+
+
+@revision_equipos_blueprint.route('/armados-pendientes', methods=['GET'])
+def listar_armados_pendientes():
+    armados = Armado.query.options(
+        joinedload(Armado.centro).joinedload(Centro.cliente), joinedload(Armado.tecnico),
+        selectinload(Armado.participaciones).joinedload(ArmadoParticipacion.tecnico),
+    ).filter(func.lower(func.trim(Armado.estado)).in_(
+        ['pendiente', 'en_proceso', 'prefinalizado']),
+    ).order_by(Armado.fecha_asignacion.desc(), Armado.id_armado.desc()).all()
+    resultado = []
+    for armado in armados:
+        # Match the assembly roster: active participations replace the legacy assignee.
+        participaciones = sorted((p for p in armado.participaciones if p.fecha_fin is None),
+                                key=lambda p: (p.fecha_inicio or datetime.min.date(), p.id_participacion))
+        candidatos = [p.tecnico for p in participaciones] or [armado.tecnico]
+        tecnicos, vistos = [], set()
+        for tecnico in candidatos:
+            if tecnico and tecnico.id not in vistos:
+                vistos.add(tecnico.id)
+                tecnicos.append({'id': tecnico.id, 'nombre': tecnico.name})
+        centro = armado.centro
+        resultado.append({
+            'id_armado': armado.id_armado,
+            'centro': {'id': armado.centro_id, 'nombre': centro.nombre if centro else None,
+                       'cliente': centro.cliente.nombre if centro and centro.cliente else None},
+            'estado': armado.estado.strip().lower(),
+            'fecha_asignacion': armado.fecha_asignacion.isoformat() if armado.fecha_asignacion else None,
+            'fecha_inicio': armado.fecha_inicio.isoformat() if armado.fecha_inicio else None,
+            'tecnicos': tecnicos,
+        })
+    return jsonify(resultado), 200
+
+
+@revision_equipos_blueprint.route('/terrenos-pendientes', methods=['GET'])
+def listar_terrenos_pendientes():
+    soportes = Soporte.query.options(joinedload(Soporte.centro).joinedload(Centro.cliente)).filter(
+        func.lower(func.trim(Soporte.tipo)) == 'terreno',
+        func.lower(func.trim(func.coalesce(Soporte.estado, 'pendiente'))).in_(
+            ['pendiente', 'en_proceso', 'en proceso', 'en_seguimiento', 'en seguimiento']),
+    ).order_by(Soporte.fecha_soporte.desc(), Soporte.id_soporte.desc()).all()
+    ids = [soporte.id_soporte for soporte in soportes]
+    actividades = Actividad.query.options(
+        joinedload(Actividad.encargado_principal), joinedload(Actividad.encargado_ayudante),
+        selectinload(Actividad.encargados),
+    ).filter(Actividad.soporte_id.in_(ids)).order_by(Actividad.fecha_inicio.asc(), Actividad.id_actividad.asc()).all() if ids else []
+    por_soporte = {soporte.id_soporte: [] for soporte in soportes}
+    centros = {soporte.id_soporte: soporte.centro_id for soporte in soportes}
+    estados_inactivos = {'cancelado', 'cancelada', 'anulado', 'anulada', 'finalizado', 'finalizada',
+                        'resuelto', 'resuelta', 'cerrado', 'cerrada', 'terminado', 'terminada', 'completado', 'completada'}
+    for actividad in actividades:
+        if actividad.centro_id != centros[actividad.soporte_id] or (actividad.estado or '').strip().lower() in estados_inactivos:
+            continue
+        tecnicos, vistos = [], set()
+        for tecnico in [actividad.encargado_principal, actividad.encargado_ayudante, *(actividad.encargados or [])]:
+            if tecnico and tecnico.id_encargado not in vistos:
+                vistos.add(tecnico.id_encargado)
+                tecnicos.append({'id': tecnico.id_encargado, 'nombre': tecnico.nombre_encargado})
+        por_soporte[actividad.soporte_id].append({
+            'id_actividad': actividad.id_actividad, 'nombre': actividad.nombre_actividad,
+            'fecha_inicio': actividad.fecha_inicio.isoformat() if actividad.fecha_inicio else None,
+            'estado': actividad.estado, 'tecnicos': tecnicos,
+        })
+    # This is a shared work-request inbox, not another department's equipment inventory.
+    return jsonify([{
+        'id_soporte': soporte.id_soporte, 'case_code': soporte.case_code,
+        'centro': {'id': soporte.centro_id, 'nombre': soporte.centro.nombre if soporte.centro else None,
+                   'cliente': soporte.centro.cliente.nombre if soporte.centro and soporte.centro.cliente else None},
+        'problema': soporte.problema, 'sugerencia': soporte.sugerencia,
+        'responsabilidad_falla': soporte.responsabilidad_falla or 'por_determinar',
+        'prioridad': soporte.prioridad or 'media',
+        'estado': 'pendiente' if (soporte.estado or 'pendiente').strip().lower() == 'pendiente' else 'en_proceso',
+        'fecha_soporte': soporte.fecha_soporte.isoformat() if soporte.fecha_soporte else None,
+        'actividades': por_soporte[soporte.id_soporte],
+    } for soporte in soportes]), 200
 
 
 @revision_equipos_blueprint.route("/ordenes", methods=["GET"])
@@ -338,6 +526,18 @@ def crear_orden():
 
         usuario = _usuario_actual()
 
+        candidatos_reserva = detalles_payload if detalles_payload is not None else [
+            {'numero_serie': item.numero_serie, 'retiro_equipo_id': item.id_retiro_equipo}
+            for item in (retiro.equipos if retiro else [])]
+        for candidato in sorted((c for c in candidatos_reserva if isinstance(c, dict)), key=lambda c: str(c.get('numero_serie') or '')):
+            item = db.session.get(BodegaInventarioEquipo, candidato.get('bodega_equipo_id')) if candidato.get('bodega_equipo_id') else None
+            serie = item.numero_serie if item else candidato.get('numero_serie')
+            bloquear_serie_reserva(serie)
+            if item:
+                BodegaInventarioEquipo.query.filter_by(id_bodega_equipo=item.id_bodega_equipo).with_for_update().first()
+            if reserva_activa(candidato.get('bodega_equipo_id'), candidato.get('retiro_equipo_id'), serie):
+                return jsonify({'error': 'El equipo esta reservado para un trabajo. Cancela su reserva antes de iniciar otra revision.'}), 409
+
         orden = RevisionEquipoOrden(
             retiro_terreno_id=retiro.id_retiro_terreno if retiro else None,
             centro_id=centro.id_centro if centro else None,
@@ -398,6 +598,10 @@ def actualizar_orden(id_orden):
         if not orden:
             return jsonify({"error": "Orden no encontrada"}), 404
         detalles_orden = list(orden.detalles or [])
+        for detalle in sorted(detalles_orden, key=lambda d: d.numero_serie or ''):
+            bloquear_serie_reserva(detalle.numero_serie)
+            if _reserva_detalle(detalle):
+                return jsonify({'error': 'La orden tiene equipos reservados. Cancela sus reservas antes de editarla.'}), 409
         if detalles_orden and all(bool(detalle.disponible_bodega) for detalle in detalles_orden):
             return jsonify({"error": "La orden ya forma parte del historial y no puede modificarse"}), 409
 
@@ -551,6 +755,16 @@ def devolver_operativos_bodega(id_orden):
 
         usuario = _usuario_actual()
         observacion = data.get("observacion")
+        for detalle in detalles:
+            reserva = _reserva_detalle(detalle)
+            if reserva:
+                destino = db.session.get(Armado, reserva.armado_id) if reserva.tipo == 'armado' and reserva.armado_id else (
+                    db.session.get(Soporte, reserva.soporte_id) if reserva.soporte_id else None)
+                estados = {'pendiente', 'en_proceso', 'prefinalizado'} if reserva.tipo == 'armado' else {
+                    'pendiente', 'en_proceso', 'en proceso', 'en_seguimiento', 'en seguimiento'}
+                if not destino or (destino.estado or '').strip().lower() not in estados or detalle.resultado != 'operativo' or (
+                        reserva.tipo == 'mantencion' and (destino.tipo or '').strip().lower() != 'terreno'):
+                    return jsonify({'error': 'El destino de la reserva ya no esta vigente. Cancela la reserva antes de entregar.'}), 409
         actualizados = 0
         ya_devueltos = 0
         for d in detalles:

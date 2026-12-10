@@ -18,6 +18,7 @@ from ..models import (
     db,
 )
 from ..socketio_ext import emit_inventario_event
+from ..reservas_equipos import reserva_activa, serializar_reserva, bloquear_serie_reserva
 
 # Crear el blueprint
 inventarios_blueprint = Blueprint('inventarios', __name__)
@@ -126,6 +127,7 @@ def _serialize_bodega_equipo(item: BodegaInventarioEquipo):
         "imagen_base64": item.imagen_base64,
         "imagen_nombre": item.imagen_nombre,
         "estado_asignacion": item.estado_asignacion,
+        "reserva": serializar_reserva(reserva_activa(bodega_id=item.id_bodega_equipo, serie=item.numero_serie)),
         "tecnico_asignado_id": item.tecnico_asignado_id,
         "tecnico_asignado_nombre": item.tecnico_asignado_nombre,
         "asignado_por_id": item.asignado_por_id,
@@ -179,6 +181,10 @@ def _disponibilidad_asignacion(item, revision=None):
                 "asignable": clave == "listo", "area": area,
                 "orden_id": revision[1].id_revision_orden if revision else None}
 
+    reserva = reserva_activa(bodega_id=item.id_bodega_equipo, serie=item.numero_serie)
+    if reserva:
+        destino = serializar_reserva(reserva)
+        return estado('reservado', 'Reservado', f"Reservado para {destino['centro']} / {destino['etiqueta']}. No esta libre para asignacion directa.")
     if _normalizar_busqueda(item.estado_asignacion or "en_bodega") != "en_bodega":
         return estado("asignado", "Ya asignado", "El equipo esta asignado a otro proceso.")
     ubicacion = _normalizar_busqueda(item.ubicacion or "Bodega central")
@@ -816,7 +822,7 @@ def listar_bodega_equipos():
                 if disponibilidad['estado'] == 'asignado':
                     continue
                 ubicacion = _normalizar_busqueda(item.ubicacion or 'Bodega central')
-                if ubicacion != 'bodega central' and disponibilidad['estado'] not in ('en_revision', 'por_entregar'):
+                if ubicacion != 'bodega central' and disponibilidad['estado'] not in ('en_revision', 'por_entregar', 'reservado'):
                     continue
                 registro = _serialize_bodega_equipo(item)
                 registro['disponibilidad_asignacion'] = disponibilidad
@@ -892,6 +898,9 @@ def actualizar_bodega_equipo(id_bodega_equipo):
     if not item:
         return jsonify({"error": "Equipo no encontrado"}), 404
     try:
+        bloquear_serie_reserva(item.numero_serie)
+        if reserva_activa(bodega_id=item.id_bodega_equipo, serie=item.numero_serie):
+            return jsonify({'error': 'El equipo esta reservado. Cancela la reserva antes de modificarlo.'}), 409
         if "numero_serie" in data:
             serie = str(data.get("numero_serie") or "").strip()
             if not serie:
@@ -995,6 +1004,9 @@ def eliminar_bodega_equipo(id_bodega_equipo):
     if not item:
         return jsonify({"error": "Equipo no encontrado"}), 404
     try:
+        bloquear_serie_reserva(item.numero_serie)
+        if reserva_activa(bodega_id=item.id_bodega_equipo, serie=item.numero_serie):
+            return jsonify({'error': 'El equipo esta reservado. Cancela la reserva antes de eliminarlo.'}), 409
         db.session.delete(item)
         db.session.commit()
         emit_inventario_event("inventario_updated", {
@@ -1009,10 +1021,14 @@ def eliminar_bodega_equipo(id_bodega_equipo):
 @inventarios_blueprint.route('/bodega_equipos/<int:id_bodega_equipo>/asignar_tecnico', methods=['POST'])
 def asignar_bodega_equipo_tecnico(id_bodega_equipo):
     data = request.get_json() or {}
-    item = BodegaInventarioEquipo.query.filter_by(id_bodega_equipo=id_bodega_equipo).with_for_update().first()
+    item = db.session.get(BodegaInventarioEquipo, id_bodega_equipo)
     if not item:
         return jsonify({"error": "Equipo no encontrado"}), 404
     try:
+        bloquear_serie_reserva(item.numero_serie)
+        item = BodegaInventarioEquipo.query.filter_by(id_bodega_equipo=id_bodega_equipo).populate_existing().with_for_update().first()
+        if not item:
+            return jsonify({'error': 'Equipo no encontrado'}), 404
         revision = _revisiones_para_asignacion([item]).get(item.id_bodega_equipo)
         disponibilidad = _disponibilidad_asignacion(item, revision)
         if not disponibilidad['asignable']:

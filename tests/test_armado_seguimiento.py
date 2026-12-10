@@ -707,6 +707,28 @@ class SeguimientoRoutesTest(unittest.TestCase):
         self.client.put('/armados/1', json={'estado': 'finalizado'})
         self.assertEqual(self.armado.fecha_cierre, TODAY)
 
+    def test_replacing_assembly_technician_notifies_work_inbox(self):
+        with patch.object(routes, 'emitir_actualizacion_armado') as emitir:
+            response = self.client.post('/armados/1/participaciones', json={'tecnico_id': self.users['Otro'].id})
+            self.assertEqual(response.status_code, 201)
+            emitir.assert_called_once_with(1, 'armado')
+        activos = models.ArmadoParticipacion.query.filter_by(armado_id=1, fecha_fin=None).all()
+        self.assertEqual([p.tecnico_id for p in activos], [self.users['Otro'].id])
+
+    def test_changing_participation_notifies_work_inbox(self):
+        participacion = models.ArmadoParticipacion.query.filter_by(armado_id=1).first()
+        with patch.object(routes, 'emitir_actualizacion_armado') as emitir:
+            response = self.client.put(f'/armados/participaciones/{participacion.id_participacion}',
+                json={'fecha_fin': '2026-10-20'})
+            self.assertEqual(response.status_code, 200)
+            emitir.assert_called_once_with(1, 'armado')
+        self.assertEqual(participacion.fecha_fin, TODAY)
+
+    def test_invalid_participation_does_not_notify_work_inbox(self):
+        with patch.object(routes, 'emitir_actualizacion_armado') as emitir:
+            self.assertEqual(self.client.post('/armados/1/participaciones', json={}).status_code, 400)
+            emitir.assert_not_called()
+
     def test_editing_legacy_record_does_not_invent_dates_or_overwrite_existing(self):
         self.armado.fecha_cierre = None
         db.session.commit()

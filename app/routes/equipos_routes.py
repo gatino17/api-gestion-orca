@@ -5,6 +5,7 @@ from sqlalchemy import text
 from flask import Blueprint, request, jsonify
 from ..models import EquiposIP, Centro, db, Armado, ArmadoCajaMovimiento, ActaEntrega, BodegaInventarioEquipo
 from ..socketio_ext import emit_armado_event, emit_inventario_event
+from ..reservas_equipos import reserva_activa, serializar_reserva
 from datetime import datetime
 
 equipos_bp = Blueprint('equipos', __name__)
@@ -121,6 +122,12 @@ def _validar_serie_al_guardar(numero_serie, exclude_equipo_id=None):
         db.session.execute(text("SET LOCAL lock_timeout = '5s'"))
         db.session.execute(text('SELECT pg_advisory_xact_lock(:clave)'), {'clave': clave})
     conflicto = _buscar_conflicto_serie(numero_serie, exclude_equipo_id)
+    bodega = _buscar_inventario_bodega_por_serie_o_codigo(numero_serie=numero_serie)
+    reserva = reserva_activa(bodega_id=bodega.id_bodega_equipo if bodega else None, serie=numero_serie)
+    if reserva:
+        destino = serializar_reserva(reserva)
+        return {'error': f"El equipo esta reservado para {destino['centro']} / {destino['etiqueta']}.",
+                'tipo': 'equipo_reservado', 'reserva': destino}
     return _datos_serie_duplicada(numero_serie, conflicto) if conflicto else None
 
 
@@ -148,6 +155,8 @@ def _buscar_inventario_bodega_por_serie_o_codigo(numero_serie=None, codigo=None)
 
 def _inventario_disponible_para_armado(item):
     if not item:
+        return False
+    if reserva_activa(bodega_id=item.id_bodega_equipo, serie=item.numero_serie):
         return False
     estado_asignacion = _normalizar_texto(item.estado_asignacion or "en_bodega")
     ubicacion = _normalizar_texto(item.ubicacion or "Bodega central")
@@ -212,6 +221,14 @@ def validar_serie_equipo():
 
     exclude_equipo_id = request.args.get('exclude_equipo_id', type=int)
     centro_id_actual = request.args.get('centro_id', type=int)
+
+    bodega = _buscar_inventario_bodega_por_serie_o_codigo(numero_serie=numero_serie)
+    reserva = reserva_activa(bodega_id=bodega.id_bodega_equipo if bodega else None, serie=numero_serie)
+    if reserva:
+        destino = serializar_reserva(reserva)
+        return jsonify({'duplicado': True, 'tipo': 'equipo_reservado', 'numero_serie': numero_serie,
+            'error': f"Reservado para {destino['centro']} / {destino['etiqueta']}.", 'reserva': destino,
+            'equipo': {'nombre': reserva.equipo_nombre, 'centro_nombre': destino['centro'], 'estado_equipo': 'Reservado'}}), 200
 
     conflicto = _buscar_conflicto_serie(numero_serie, exclude_equipo_id)
 

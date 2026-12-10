@@ -1098,6 +1098,40 @@ class RevisionEquipoDetalle(db.Model):
         )
 
 
+class ReservaEquipoTrabajo(db.Model):
+    __tablename__ = 'reservas_equipos_trabajo'
+
+    id_reserva = db.Column(db.Integer, primary_key=True)
+    revision_detalle_id = db.Column(db.Integer, db.ForeignKey('revision_equipos_detalles.id_revision_detalle', ondelete='SET NULL'), index=True)
+    bodega_equipo_id = db.Column(db.Integer, db.ForeignKey('bodega_inventario_equipos.id_bodega_equipo', ondelete='SET NULL'), index=True)
+    retiro_equipo_id = db.Column(db.Integer, db.ForeignKey('retiros_terreno_equipos.id_retiro_equipo', ondelete='SET NULL'), index=True)
+    serie_normalizada = db.Column(db.String(120), nullable=True)
+    equipo_nombre = db.Column(db.String(160), nullable=False)
+    tipo = db.Column(db.String(20), nullable=False)
+    armado_id = db.Column(db.Integer, db.ForeignKey('armados.id_armado', ondelete='SET NULL'))
+    soporte_id = db.Column(db.Integer, db.ForeignKey('soporte.id_soporte', ondelete='SET NULL'))
+    destino_numero = db.Column(db.Integer, nullable=False)
+    centro_nombre = db.Column(db.String(160), nullable=False)
+    cliente_nombre = db.Column(db.String(160), nullable=True)
+    estado = db.Column(db.String(20), nullable=False, default='reservado')
+    creado_por_id = db.Column(db.Integer, db.ForeignKey('users.id', ondelete='SET NULL'))
+    creado_por_nombre = db.Column(db.String(120), nullable=False)
+    fecha_reserva = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    motivo_cancelacion = db.Column(db.Text, nullable=True)
+    cancelado_por_nombre = db.Column(db.String(120), nullable=True)
+    fecha_cancelacion = db.Column(db.DateTime, nullable=True)
+
+    __table_args__ = (
+        db.CheckConstraint("tipo IN ('armado', 'mantencion')", name='ck_reserva_tipo'),
+        db.CheckConstraint("estado IN ('reservado', 'cancelado')", name='ck_reserva_estado'),
+        # Partial unique indexes arbitrate concurrent reservations, including duplicate stock rows.
+        *(db.Index(f'uq_reserva_activa_{campo}', campo, unique=True,
+                   postgresql_where=db.text("estado = 'reservado'"),
+                   sqlite_where=db.text("estado = 'reservado'"))
+          for campo in ('revision_detalle_id', 'bodega_equipo_id', 'retiro_equipo_id', 'serie_normalizada')),
+    )
+
+
 class RevisionEquipoEvento(db.Model):
     __tablename__ = 'revision_equipos_eventos'
 

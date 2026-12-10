@@ -2232,6 +2232,7 @@ def crear_participacion(id_armado):
 
     db.session.commit()
 
+    emitir_actualizacion_armado(id_armado, "armado")
     return jsonify({"message": "Participacion creada", "id_participacion": nueva.id_participacion if nueva else None}), 201
 
 
@@ -2243,6 +2244,7 @@ def actualizar_participacion(id_participacion):
     participacion.fecha_fin = parse_date(data.get('fecha_fin'))
     participacion.nota = data.get('nota', participacion.nota)
     db.session.commit()
+    emitir_actualizacion_armado(participacion.armado_id, "armado")
     return jsonify({"message": "ParticipaciÃ³n actualizada"}), 200
 
 
