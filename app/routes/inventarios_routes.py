@@ -14,11 +14,13 @@ from ..models import (
     BodegaInventarioEscaneo,
     RevisionEquipoDetalle,
     RevisionEquipoOrden,
+    RevisionEquipoEvento,
     User,
     db,
 )
 from ..socketio_ext import emit_inventario_event
 from ..reservas_equipos import reserva_activa, serializar_reserva, bloquear_serie_reserva
+from ..equipo_revision_trazabilidad import tecnicos_reserva, usuario_actual
 
 # Crear el blueprint
 inventarios_blueprint = Blueprint('inventarios', __name__)
@@ -184,7 +186,13 @@ def _disponibilidad_asignacion(item, revision=None):
     reserva = reserva_activa(bodega_id=item.id_bodega_equipo, serie=item.numero_serie)
     if reserva:
         destino = serializar_reserva(reserva)
-        return estado('reservado', 'Reservado', f"Reservado para {destino['centro']} / {destino['etiqueta']}. No esta libre para asignacion directa.")
+        resultado = estado('reservado', 'Reservado', f"Reservado para {destino['centro']} - {destino['etiqueta']}.")
+        resultado['asignable'] = bool(destino['entregado_bodega'] and destino['tecnicos'] and revision and
+            revision[0].id_revision_detalle == reserva.revision_detalle_id and revision[0].resultado == 'operativo' and
+            revision[1].estado == 'cerrado' and item.estado_asignacion == 'en_bodega' and
+            _normalizar_busqueda(item.ubicacion) == 'bodega central' and _normalizar_busqueda(item.estado_equipo) == 'operativo')
+        resultado['motivo'] += ' Solo puede entregarse a un tecnico de ese trabajo.' if resultado['asignable'] else ' Aun no esta habilitado para entregar al tecnico.'
+        return resultado
     if _normalizar_busqueda(item.estado_asignacion or "en_bodega") != "en_bodega":
         return estado("asignado", "Ya asignado", "El equipo esta asignado a otro proceso.")
     ubicacion = _normalizar_busqueda(item.ubicacion or "Bodega central")
@@ -826,6 +834,8 @@ def listar_bodega_equipos():
                     continue
                 registro = _serialize_bodega_equipo(item)
                 registro['disponibilidad_asignacion'] = disponibilidad
+                revision = revisiones.get(item.id_bodega_equipo)
+                registro['ip_configurada'] = revision[0].ip_configurada if revision else None
                 data.append(registro)
         if q:
             data = [
@@ -1045,7 +1055,16 @@ def asignar_bodega_equipo_tecnico(id_bodega_equipo):
         if not tecnico:
             return jsonify({"error": "Tecnico no encontrado"}), 404
 
-        actual = _usuario_actual_desde_token()
+        actual = usuario_actual() or _usuario_actual_desde_token()
+        reserva = reserva_activa(bodega_id=item.id_bodega_equipo, serie=item.numero_serie)
+        if reserva:
+            if not actual or _normalizar_busqueda(actual.rol) not in {'admin', 'superadmin', 'inventario', 'bodega', 'operaciones', 'almacen', 'logistica', 'logistico'}:
+                return jsonify({'error': 'No tienes permiso para entregar equipos reservados.'}), 403
+            if data.get('reserva_id') != reserva.id_reserva or tecnico_id not in {t['id'] for t in tecnicos_reserva(reserva)}:
+                return jsonify({'error': 'Selecciona la reserva vigente y un tecnico asignado a ese trabajo.'}), 409
+            db.session.add(RevisionEquipoEvento(revision_orden_id=revision[1].id_revision_orden,
+                revision_detalle_id=revision[0].id_revision_detalle, evento='entregado_tecnico',
+                observacion=f'Reserva #{reserva.id_reserva}. Tecnico: {tecnico.name}', user_id=actual.id, user_nombre=actual.name))
         item.estado_asignacion = "asignado_tecnico"
         item.tecnico_asignado_id = tecnico.id
         item.tecnico_asignado_nombre = tecnico.name or tecnico.email

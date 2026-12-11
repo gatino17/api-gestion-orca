@@ -21,6 +21,7 @@ for name, folder in [(NAMESPACE, APP_PATH), (NAMESPACE + '.routes', APP_PATH / '
 socket = types.ModuleType(NAMESPACE + '.socketio_ext')
 socket.emit_armado_event = Mock()
 socket.emit_actividad_event = Mock()
+socket.emit_inventario_event = Mock()
 sys.modules[socket.__name__] = socket
 models = importlib.import_module(NAMESPACE + '.models')
 db = importlib.import_module(NAMESPACE + '.database').db

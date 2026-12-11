@@ -5,7 +5,8 @@ from sqlalchemy import text
 from flask import Blueprint, request, jsonify
 from ..models import EquiposIP, Centro, db, Armado, ArmadoCajaMovimiento, ActaEntrega, BodegaInventarioEquipo, RevisionEquipoDetalle
 from ..socketio_ext import emit_armado_event, emit_inventario_event
-from ..reservas_equipos import reserva_activa, serializar_reserva
+from ..reservas_equipos import reserva_activa, serializar_reserva, bloquear_serie_reserva
+from ..equipo_revision_trazabilidad import error_uso_reserva, ip_revision, preparar_ip, aplicar_reserva
 from datetime import datetime
 
 equipos_bp = Blueprint('equipos', __name__)
@@ -130,7 +131,7 @@ def _datos_equipo_reservado(numero_serie, reserva):
     }
 
 
-def _validar_serie_al_guardar(numero_serie, exclude_equipo_id=None):
+def _validar_serie_al_guardar(numero_serie, exclude_equipo_id=None, contexto=None):
     serie = _normalizar_texto(numero_serie)
     if not serie:
         return None
@@ -143,7 +144,12 @@ def _validar_serie_al_guardar(numero_serie, exclude_equipo_id=None):
     bodega = _buscar_inventario_bodega_por_serie_o_codigo(numero_serie=numero_serie)
     reserva = reserva_activa(bodega_id=bodega.id_bodega_equipo if bodega else None, serie=numero_serie)
     if reserva:
-        return _datos_equipo_reservado(numero_serie, reserva)
+        contexto = contexto if contexto is not None else (request.get_json(silent=True) or {})
+        error = error_uso_reserva(reserva, contexto.get('centro_id'), contexto.get('armado_id'), contexto.get('mantencion_id'))
+        if error:
+            respuesta = _datos_equipo_reservado(numero_serie, reserva)
+            respuesta['motivo_bloqueo'] = error
+            return respuesta
     return _datos_serie_duplicada(numero_serie, conflicto) if conflicto else None
 
 
@@ -241,7 +247,17 @@ def validar_serie_equipo():
     bodega = _buscar_inventario_bodega_por_serie_o_codigo(numero_serie=numero_serie)
     reserva = reserva_activa(bodega_id=bodega.id_bodega_equipo if bodega else None, serie=numero_serie)
     if reserva:
-        return jsonify(_datos_equipo_reservado(numero_serie, reserva)), 200
+        error = error_uso_reserva(reserva, centro_id_actual, request.args.get('armado_id'), request.args.get('mantencion_id'))
+        if error:
+            respuesta = _datos_equipo_reservado(numero_serie, reserva)
+            respuesta['motivo_bloqueo'] = error
+            return jsonify(respuesta), 200
+        conflicto = _buscar_conflicto_serie(numero_serie, exclude_equipo_id)
+        if conflicto:
+            return jsonify(_datos_serie_duplicada(numero_serie, conflicto)), 200
+        actual = db.session.get(EquiposIP, exclude_equipo_id) if exclude_equipo_id else None
+        return jsonify({'duplicado': False, 'ip_configurada': ip_revision(numero_serie),
+            'ip_actual': actual.ip if actual else None, 'reserva_autorizada': serializar_reserva(reserva)}), 200
 
     conflicto = _buscar_conflicto_serie(numero_serie, exclude_equipo_id)
 
@@ -267,7 +283,8 @@ def validar_serie_equipo():
                     "estado_asignacion": item_bodega.estado_asignacion,
                 }
             }), 200
-        return jsonify({"duplicado": False}), 200
+        return jsonify({'duplicado': False, 'ip_configurada': ip_revision(numero_serie),
+            'ip_actual': equipo_actual.ip if equipo_actual else None}), 200
 
     return jsonify(_datos_serie_duplicada(numero_serie, conflicto)), 200
 
@@ -282,10 +299,13 @@ def crear_equipo():
         conflicto = _validar_serie_al_guardar(data.get('numero_serie'))
         if conflicto:
             return jsonify(conflicto), 409
+        ip, error_ip = preparar_ip(data.get('numero_serie'), centro.id_centro, data)
+        if error_ip:
+            return jsonify(error_ip), 409
         nuevo_equipo = EquiposIP(
             centro_id=data.get('centro_id'),
             nombre=data.get('nombre'),
-            ip=data.get('ip'),
+            ip=ip,
             observacion=data.get('observacion'),
             codigo=data.get('codigo'),
             numero_serie=data.get('numero_serie'),
@@ -296,6 +316,10 @@ def crear_equipo():
             observacion_registro=data.get('observacion_registro')
         )
         db.session.add(nuevo_equipo)
+        reserva_trabajo = reserva_activa(serie=nuevo_equipo.numero_serie)
+        if reserva_trabajo:
+            db.session.flush()
+            aplicar_reserva(reserva_trabajo, nuevo_equipo)
         # registrar movimiento si hay armado asociado opcionalmente
         armado_id = data.get('armado_id')
         inventario_reservado = None
@@ -318,6 +342,8 @@ def crear_equipo():
                 tecnico_id=data.get('caja_tecnico_id')
             ))
         db.session.commit()
+        if reserva_trabajo:
+            emit_inventario_event('inventario_updated', {'tipo': 'reserva_aplicada', 'id_bodega_equipo': reserva_trabajo.bodega_equipo_id})
         if inventario_reservado:
             emit_inventario_event('inventario_updated', {
                 'tipo': 'equipo_reservado_armado', 'id_bodega_equipo': inventario_reservado.id_bodega_equipo,
@@ -346,11 +372,21 @@ def actualizar_equipo(id_equipo):
     data = request.json
     try:
         serie_nueva = data.get('numero_serie', equipo.numero_serie)
+        bloquear_serie_reserva(serie_nueva)
+        contexto = {**data, 'centro_id': equipo.centro_id}
         if _normalizar_texto(serie_nueva) != _normalizar_texto(equipo.numero_serie):
-            conflicto = _validar_serie_al_guardar(serie_nueva, equipo.id_equipo)
+            conflicto = _validar_serie_al_guardar(serie_nueva, equipo.id_equipo, contexto)
             if conflicto:
                 return jsonify(conflicto), 409
-        equipo.ip = data.get('ip', equipo.ip)
+        ip, error_ip = preparar_ip(serie_nueva, equipo.centro_id, contexto, equipo)
+        if error_ip:
+            return jsonify(error_ip), 409
+        reserva_trabajo = reserva_activa(serie=serie_nueva)
+        if reserva_trabajo:
+            error = error_uso_reserva(reserva_trabajo, equipo.centro_id, data.get('armado_id'), data.get('mantencion_id'))
+            if error:
+                return jsonify({'tipo': 'equipo_reservado', 'error': error}), 409
+        equipo.ip = ip
         equipo.observacion = data.get('observacion', equipo.observacion)
         equipo.codigo = data.get('codigo', equipo.codigo)
         equipo.numero_serie = data.get('numero_serie', equipo.numero_serie)
@@ -361,6 +397,8 @@ def actualizar_equipo(id_equipo):
             equipo.estado_registro = data.get('estado_registro') or 'normal'
         if 'observacion_registro' in data:
             equipo.observacion_registro = data.get('observacion_registro')
+        if reserva_trabajo:
+            aplicar_reserva(reserva_trabajo, equipo)
         # registrar movimiento si viene armado_id
         armado_id = data.get('armado_id')
         inventario_reservado = None
@@ -384,6 +422,8 @@ def actualizar_equipo(id_equipo):
                 tecnico_id=equipo.caja_tecnico_id
             ))
         db.session.commit()
+        if reserva_trabajo:
+            emit_inventario_event('inventario_updated', {'tipo': 'reserva_aplicada', 'id_bodega_equipo': reserva_trabajo.bodega_equipo_id})
         if inventario_reservado:
             emit_inventario_event('inventario_updated', {
                 'tipo': 'equipo_reservado_armado', 'id_bodega_equipo': inventario_reservado.id_bodega_equipo,

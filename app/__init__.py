@@ -6,6 +6,7 @@ from .config import Config
 from .database import db
 from .ticket_iso_schema import ensure_ticket_iso_schema
 from .soporte_schema import ensure_soporte_schema
+from .revision_ip_schema import ensure_revision_ip_schema
 from .permisos_schema import ensure_permisos_conexion_schema, ensure_permisos_pendientes_schema, ensure_mantenciones_campos_schema
 from .smtp_config import configurar_smtp_desde_archivo
 from flask import send_from_directory
@@ -151,6 +152,7 @@ def create_app():
 
     with app.app_context():
         db.create_all()
+        ensure_revision_ip_schema(db.engine)
         ensure_permisos_conexion_schema(db.engine)
         ensure_permisos_pendientes_schema(db.engine)
         ensure_mantenciones_campos_schema(db.engine)

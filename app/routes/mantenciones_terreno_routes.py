@@ -5,6 +5,10 @@ import re
 from flask import Blueprint, jsonify, request
 
 from ..database import db
+from ..reservas_equipos import reserva_activa
+from ..equipo_revision_trazabilidad import preparar_ip, aplicar_reserva
+from ..socketio_ext import emit_inventario_event
+from .equipos_routes import _validar_serie_al_guardar
 from ..informes_campos import normalizar_boca_conexion, normalizar_trabajo_pendiente, normalizar_nombre_recepciona
 from ..models import Armado, ArmadoCajaMovimiento, CambioEquipoMantencion, Centro, EquiposIP, MantencionTerreno
 
@@ -503,10 +507,23 @@ def crear_cambio_equipo_mantencion(id_mantencion_terreno):
         serie_anterior = equipo.numero_serie
         codigo_anterior = equipo.codigo
 
+        contexto = {**data, 'centro_id': equipo.centro_id, 'mantencion_id': mantencion.id_mantencion_terreno}
+        if serie_nueva:
+            conflicto = _validar_serie_al_guardar(serie_nueva, equipo.id_equipo, contexto)
+            if conflicto:
+                return jsonify(conflicto), 409
+        ip, error_ip = preparar_ip(serie_nueva or equipo.numero_serie, equipo.centro_id, contexto, equipo)
+        if error_ip:
+            return jsonify(error_ip), 409
+        reserva_trabajo = reserva_activa(serie=serie_nueva) if serie_nueva else None
+
         if serie_nueva:
             equipo.numero_serie = serie_nueva
         if codigo_nuevo:
             equipo.codigo = codigo_nuevo
+        equipo.ip = ip
+        if reserva_trabajo:
+            aplicar_reserva(reserva_trabajo, equipo)
 
         armado_id = data.get("armado_id")
         armado = None
@@ -559,6 +576,8 @@ def crear_cambio_equipo_mantencion(id_mantencion_terreno):
             )
 
         db.session.commit()
+        if reserva_trabajo:
+            emit_inventario_event('inventario_updated', {'tipo': 'reserva_aplicada', 'id_bodega_equipo': reserva_trabajo.bodega_equipo_id})
         return jsonify({"message": "Cambio de equipo registrado", "cambio": _serialize_cambio_equipo(cambio)}), 201
     except Exception as e:
         db.session.rollback()

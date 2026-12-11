@@ -52,6 +52,9 @@ def reserva_activa(bodega_id=None, retiro_id=None, serie=None, detalle_id=None):
 def serializar_reserva(reserva):
     if not reserva:
         return None
+    from .equipo_revision_trazabilidad import tecnicos_reserva
+    from .models import RevisionEquipoDetalle
+    detalle = db.session.get(RevisionEquipoDetalle, reserva.revision_detalle_id) if reserva.revision_detalle_id else None
     def iso(fecha):
         return fecha.isoformat() + 'Z' if fecha else None
     return {
@@ -61,4 +64,8 @@ def serializar_reserva(reserva):
         'etiqueta': f"{'Armado' if reserva.tipo == 'armado' else 'Mantencion / Soporte'} #{reserva.destino_numero}",
         'creado_por': reserva.creado_por_nombre, 'fecha_reserva': iso(reserva.fecha_reserva),
         'fecha_cancelacion': iso(reserva.fecha_cancelacion), 'motivo_cancelacion': reserva.motivo_cancelacion,
+        'entregado_bodega': bool(detalle.disponible_bodega) if detalle else False,
+        'ip_configurada': detalle.ip_configurada if detalle else None,
+        'tecnicos': tecnicos_reserva(reserva) if reserva.estado == 'reservado' else [],
+        'equipo_aplicado_id': reserva.equipo_aplicado_id, 'fecha_aplicacion': iso(reserva.fecha_aplicacion),
     }

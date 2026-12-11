@@ -9,6 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from flask import Blueprint, current_app, g, jsonify, request
 
 from ..database import db
+from ..equipo_revision_trazabilidad import normalizar_ip
 from ..socketio_ext import emit_inventario_event
 from ..reservas_equipos import (reserva_activa, serializar_reserva, normalizar_serie,
                                invalidar_reservas, bloquear_serie_reserva)
@@ -154,6 +155,7 @@ def _serialize_detalle(d: RevisionEquipoDetalle, detalles_superados=None):
         "equipo_nombre": d.equipo_nombre,
         "numero_serie": d.numero_serie,
         "codigo": d.codigo,
+        "ip_configurada": d.ip_configurada,
         "estado_asignacion": d.bodega_equipo.estado_asignacion if d.bodega_equipo else None,
         "fecha_ingreso_bodega": fecha_ingreso,
         "fecha_ingreso_bodega_origen": origen_ingreso,
@@ -314,6 +316,9 @@ def cancelar_reserva_equipo(id_reserva):
         reserva = ReservaEquipoTrabajo.query.filter_by(id_reserva=id_reserva).populate_existing().with_for_update().first()
         if reserva.estado != 'reservado':
             return jsonify({'error': 'La reserva ya fue cancelada.'}), 409
+        bodega = db.session.get(BodegaInventarioEquipo, reserva.bodega_equipo_id) if reserva.bodega_equipo_id else None
+        if bodega and bodega.estado_asignacion == 'asignado_tecnico':
+            return jsonify({'error': 'El equipo esta entregado al tecnico. Registra su devolucion a bodega antes de cancelar la reserva.'}), 409
         usuario = _usuario_actual()
         reserva.estado = 'cancelado'
         reserva.fecha_cancelacion = datetime.utcnow()
@@ -598,9 +603,12 @@ def actualizar_orden(id_orden):
         if not orden:
             return jsonify({"error": "Orden no encontrada"}), 404
         detalles_orden = list(orden.detalles or [])
+        solo_ip = set(data) == {'detalles'} and isinstance(data['detalles'], list) and bool(data['detalles']) and all(
+            isinstance(raw, dict) and set(raw) <= {'id_revision_detalle', 'ip_configurada'} for raw in data['detalles'])
         for detalle in sorted(detalles_orden, key=lambda d: d.numero_serie or ''):
             bloquear_serie_reserva(detalle.numero_serie)
-            if _reserva_detalle(detalle):
+            db.session.refresh(detalle)
+            if _reserva_detalle(detalle) and not solo_ip:
                 return jsonify({'error': 'La orden tiene equipos reservados. Cancela sus reservas antes de editarla.'}), 409
         if detalles_orden and all(bool(detalle.disponible_bodega) for detalle in detalles_orden):
             return jsonify({"error": "La orden ya forma parte del historial y no puede modificarse"}), 409
@@ -622,7 +630,7 @@ def actualizar_orden(id_orden):
             orden.estado = estado
             if estado == "en_revision" and not orden.fecha_inicio_revision:
                 orden.fecha_inicio_revision = datetime.utcnow()
-            if estado in {"cerrado", "anulado"}:
+            if estado in {"cerrado", "anulado"} and (estado != estado_anterior or not orden.fecha_cierre):
                 orden.fecha_cierre = datetime.utcnow()
             if estado == "anulado" and estado_anterior != "anulado":
                 usuario = _usuario_actual()
@@ -670,6 +678,21 @@ def actualizar_orden(id_orden):
                 d = detalles_actuales.get(detalle_id)
                 if not d:
                     continue
+                if 'ip_configurada' in raw:
+                    try:
+                        ip = normalizar_ip(raw['ip_configurada'])
+                    except ValueError as error:
+                        db.session.rollback()
+                        return jsonify({'error': str(error)}), 400
+                    if ip != d.ip_configurada and (d.disponible_bodega or d.id_revision_detalle in _detalles_con_revision_posterior()):
+                        db.session.rollback()
+                        return jsonify({'error': 'No se puede cambiar la IP de un equipo entregado o con una revision posterior.'}), 409
+                    if ip != d.ip_configurada:
+                        usuario = _usuario_actual()
+                        db.session.add(RevisionEquipoEvento(revision_orden_id=id_orden, revision_detalle_id=d.id_revision_detalle,
+                            evento='ip_configurada', observacion=f'IP anterior: {d.ip_configurada or "Sin IP"}. IP nueva: {ip or "Sin IP"}',
+                            user_id=usuario.id, user_nombre=usuario.name))
+                        d.ip_configurada = ip
                 if "checklist_ok" in raw:
                     d.checklist_ok = bool(raw.get("checklist_ok"))
                 if "diagnostico" in raw:

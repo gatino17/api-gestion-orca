@@ -1080,6 +1080,7 @@ class RevisionEquipoDetalle(db.Model):
     equipo_nombre = db.Column(db.String(120), nullable=False)
     numero_serie = db.Column(db.String(60), nullable=True)
     codigo = db.Column(db.String(60), nullable=True)
+    ip_configurada = db.Column(db.String(15), nullable=True)
     checklist_ok = db.Column(db.Boolean, nullable=False, default=False)
     diagnostico = db.Column(db.Text, nullable=True)
     resultado = db.Column(db.String(30), nullable=True)  # operativo | reparable | no_reparable | requiere_repuesto
@@ -1121,9 +1122,12 @@ class ReservaEquipoTrabajo(db.Model):
     cancelado_por_nombre = db.Column(db.String(120), nullable=True)
     fecha_cancelacion = db.Column(db.DateTime, nullable=True)
 
+    equipo_aplicado_id = db.Column(db.Integer, db.ForeignKey('equipos_ip.id_equipo', ondelete='SET NULL'))
+    fecha_aplicacion = db.Column(db.DateTime, nullable=True)
+
     __table_args__ = (
         db.CheckConstraint("tipo IN ('armado', 'mantencion')", name='ck_reserva_tipo'),
-        db.CheckConstraint("estado IN ('reservado', 'cancelado')", name='ck_reserva_estado'),
+        db.CheckConstraint("estado IN ('reservado', 'cancelado', 'aplicado')", name='ck_reserva_estado'),
         # Partial unique indexes arbitrate concurrent reservations, including duplicate stock rows.
         *(db.Index(f'uq_reserva_activa_{campo}', campo, unique=True,
                    postgresql_where=db.text("estado = 'reservado'"),
