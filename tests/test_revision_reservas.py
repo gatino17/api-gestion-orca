@@ -162,9 +162,35 @@ class RevisionReservasTest(unittest.TestCase):
         self.reservar()
         validar = self.client.get('/equipos/validar-serie?numero_serie=%20S1%20').get_json()
         self.assertEqual(validar['tipo'], 'equipo_reservado')
+        self.assertIs(validar['entregado_bodega'], False)
+        self.assertEqual(validar['departamento_revision'], self.orden.area)
+        self.assertIn('falta registrar su entrega a bodega', validar['error'])
         respuesta = self.client.post('/equipos/', json={'centro_id': 2, 'nombre': 'PC', 'numero_serie': ' S1 ', 'armado_id': 27})
         self.assertEqual(respuesta.status_code, 409, respuesta.get_json())
+        self.assertEqual(respuesta.get_json(), validar)
         self.assertEqual(fixture.models.EquiposIP.query.count(), 0)
+
+    def test_aviso_de_reserva_distingue_entrega_ya_realizada(self):
+        self.reservar()
+        self.assertEqual(self.entregar().status_code, 200)
+        validar = self.client.get('/equipos/validar-serie?numero_serie=S1').get_json()
+        self.assertIs(validar['entregado_bodega'], True)
+        self.assertIn('Ya fue entregado a bodega', validar['error'])
+        self.assertNotIn('Aun permanece', validar['error'])
+        respuesta = self.client.post('/equipos/', json={'centro_id': 2, 'nombre': 'PC', 'numero_serie': 'S1', 'armado_id': 27})
+        self.assertEqual(respuesta.status_code, 409)
+        self.assertEqual(respuesta.get_json(), validar)
+
+    def test_aviso_sin_revision_no_inventa_ubicacion(self):
+        self.reservar()
+        self.reserva().revision_detalle_id = None
+        fixture.db.session.commit()
+        validar = self.client.get('/equipos/validar-serie?numero_serie=S1').get_json()
+        self.assertIsNone(validar['entregado_bodega'])
+        self.assertIsNone(validar['departamento_revision'])
+        self.assertNotIn('Aun permanece', validar['error'])
+        self.assertNotIn('Ya fue entregado', validar['error'])
+        self.assertEqual(validar['tipo'], 'equipo_reservado')
 
     def test_requiere_sesion_y_fallo_de_guardado_no_emite_avisos(self):
         with (patch.object(fixture.db.session, 'commit', side_effect=RuntimeError('Fallo simulado')),
