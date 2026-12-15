@@ -146,7 +146,7 @@ def listar_actas():
             Mantencion.centro_id.label("cid"),
             case(
                 (Mantencion.documento_mantencion.is_not(None),
-                 func.concat("http://localhost:5000/api/filtro/documento/Mantenciones/", Mantencion.id_mantencion)),
+                 func.concat("/api/filtro/documento/Mantenciones/", Mantencion.id_mantencion)),
                 else_=None
             ).label("documento_mantencion"),
             Mantencion.fecha_mantencion.label("fecha_mantencion")
@@ -163,7 +163,7 @@ def listar_actas():
             Retiro.centro_id.label("cid"),
             case(
                 (Retiro.documento.is_not(None),
-                 func.concat("http://localhost:5000/api/filtro/documento/Retiros/", Retiro.id_retiro)),
+                 func.concat("/api/filtro/documento/Retiros/", Retiro.id_retiro)),
                 else_=None
             ).label("documento_retiro"),
             Retiro.fecha_de_retiro.label("fecha_retiro")
@@ -173,7 +173,7 @@ def listar_actas():
             Traslado.centro_origen_id.label("cid"),
             case(
                 (Traslado.documento_asociado.is_not(None),
-                 func.concat("http://localhost:5000/api/filtro/documento/Traslados/", Traslado.id_traslado)),
+                 func.concat("/api/filtro/documento/Traslados/", Traslado.id_traslado)),
                 else_=None
             ).label("documento_traslado"),
             Traslado.fecha_traslado.label("fecha_traslado")
@@ -183,7 +183,7 @@ def listar_actas():
             Cese.centro_id.label("cid"),
             case(
                 (Cese.documento_cese.is_not(None),
-                 func.concat("http://localhost:5000/api/filtro/documento/Ceses/", Cese.id_cese)),
+                 func.concat("/api/filtro/documento/Ceses/", Cese.id_cese)),
                 else_=None
             ).label("documento_cese"),
             Cese.fecha_cese.label("fecha_cese")
@@ -193,7 +193,7 @@ def listar_actas():
             Inventario.centro_id.label("cid"),
             case(
                 (Inventario.documento.is_not(None),
-                 func.concat("http://localhost:5000/api/filtro/documento/Inventarios/", Inventario.id_inventario)),
+                 func.concat("/api/filtro/documento/Inventarios/", Inventario.id_inventario)),
                 else_=None
             ).label("documento_inventario")
         ).join(Centro, Inventario.centro_id == Centro.id_centro).subquery()
@@ -288,7 +288,7 @@ def listar_actas():
         ServiciosAdicionales.inicio_monitoreo.label("fecha_inicio_monitoreo"),
         case(
             (ServiciosAdicionales.documento_asociado.is_not(None),
-            func.concat("http://localhost:5000/api/filtro/documento/Servicios_Adicionales/", ServiciosAdicionales.id_servicio)),
+            func.concat("/api/filtro/documento/Servicios_Adicionales/", ServiciosAdicionales.id_servicio)),
             else_=None
         ).label("documento"),
         ServiciosAdicionales.observaciones.label("observacion")

@@ -73,6 +73,14 @@ class DocumentoCeseCentroTest(unittest.TestCase):
         lista = self.client.get('/api/centros/?per_page=0').json['centros']
         self.assertEqual(next(c for c in lista if c['id'] == 1)['cese_documento'], url)
         self.assertIsNone(next(c for c in lista if c['id'] == 2)['cese_documento'])
+        connection = fixture.db.engine.raw_connection()
+        connection.create_function('concat', -1, lambda *args: ''.join(str(arg) for arg in args if arg is not None))
+        connection.close()
+        with patch('builtins.print'):
+            response = self.client.get('/api/actas/listar', base_url='https://orca.example:24306')
+        self.assertEqual(response.status_code, 200)
+        fila = next(c for c in response.json['actividades'] if c['id_centro'] == 1)
+        self.assertEqual(fila['cese_documento'], url)
         response = self.client.get(url)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.mimetype, 'application/pdf')

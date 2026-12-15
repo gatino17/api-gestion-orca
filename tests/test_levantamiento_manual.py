@@ -136,6 +136,23 @@ class LevantamientoManualTest(unittest.TestCase):
         for seccion, tipo in [('traslados', 'Traslados'), ('ceses', 'Ceses'), ('retiros', 'Retiros'), ('mantenciones', 'Mantenciones')]:
             self.assertEqual(data['historial'][seccion][0]['documento'], f'/api/filtro/documento/{tipo}/1')
         self.assertEqual(data['inventario'][0]['documento'], '/api/inventarios/1/documento')
+        razon_social_id = db.session.get(models.Centro, 1).razon_social_id
+        db.session.add(models.ServiciosAdicionales(id_servicio=1, id_razon_social=razon_social_id,
+            fecha_instalacion=fecha, inicio_monitoreo=fecha, documento_asociado='servicio.pdf'))
+        db.session.commit()
+        connection = db.engine.raw_connection()
+        connection.create_function('concat', -1, lambda *args: ''.join(str(arg) for arg in args if arg is not None))
+        connection.close()
+        for origen in ('http://localhost:5000', 'https://orca.example:24306'):
+            with patch('builtins.print'):
+                response = self.client.get('/api/actas/listar', base_url=origen)
+            self.assertEqual(response.status_code, 200)
+            datos = response.get_json()
+            fila = next(c for c in datos['actividades'] if c['id_centro'] == 1)
+            for campo, tabla in [('traslado', 'Traslados'), ('cese', 'Ceses'), ('retiro', 'Retiros'),
+                                 ('mantencion', 'Mantenciones'), ('inventario', 'Inventarios')]:
+                self.assertEqual(fila[campo + '_documento'], f'/api/filtro/documento/{tabla}/1')
+            self.assertEqual(datos['servicios_adicionales'][0]['documento'], '/api/filtro/documento/Servicios_Adicionales/1')
 
     def test_archivo_invalido_no_crea_un_registro_sin_documento(self):
         with patch.object(routes, 'MAX_DOCUMENTO_BYTES', 32):
