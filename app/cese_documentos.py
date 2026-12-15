@@ -13,6 +13,24 @@ from .permissions import get_pages_for_role_name
 MAX_DOCUMENTO_CESE = 10 * 1024 * 1024
 
 
+class LectorPDFNoDisponible(RuntimeError):
+    pass
+
+
+def _obtener_lector_pdf():
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        try:
+            from PyPDF2 import PdfReader
+        except ImportError:
+            current_app.logger.exception('No hay un lector PDF disponible para validar documentos de cese.')
+            raise LectorPDFNoDisponible(
+                'El servidor no tiene disponible el lector PDF. Debe instalarse pypdf en el entorno del backend y reiniciar el servicio.'
+            ) from None
+    return PdfReader
+
+
 def autorizar_documento_cese(pagina):
     from .routes.auth_routes import SECRET_KEY
     cabecera = request.headers.get('Authorization', '')
@@ -37,10 +55,10 @@ def preparar_documento_cese(archivo):
     contenido = archivo.stream.read(MAX_DOCUMENTO_CESE + 1)
     if not contenido or len(contenido) > MAX_DOCUMENTO_CESE:
         raise ValueError('El documento debe tener contenido y pesar hasta 10 MB.')
+    lector_pdf = _obtener_lector_pdf() if extension == '.pdf' else None
     try:
         if extension == '.pdf':
-            from pypdf import PdfReader
-            lector = PdfReader(io.BytesIO(contenido))
+            lector = lector_pdf(io.BytesIO(contenido))
             if not contenido.startswith(b'%PDF-') or lector.is_encrypted or not lector.pages:
                 raise ValueError()
         else:
@@ -51,7 +69,8 @@ def preparar_documento_cese(archivo):
                 imagen.verify()
     except (ValueError, OSError, SyntaxError, UnidentifiedImageError, Image.DecompressionBombError):
         raise ValueError('El documento no es un PDF o una imagen valida.') from None
-    except Exception:
+    except Exception as error:
+        current_app.logger.warning('Error al leer un documento de cese (%s).', type(error).__name__, exc_info=True)
         raise ValueError('No se pudo leer el documento. Usa un PDF sin contrasena, JPG o PNG.') from None
     return contenido, extension
 

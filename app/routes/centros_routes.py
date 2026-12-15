@@ -4,7 +4,7 @@ from flask import Blueprint, request, jsonify
 from sqlalchemy import asc, desc, func
 from ..models import Centro,  Cliente, RazonSocial, EquiposIP, ConexionesEspeciales, InstalacionNueva, User, Cese
 from ..database import db
-from ..cese_documentos import autorizar_documento_cese, preparar_documento_cese, escribir_documento_cese, limpiar_documento_cese
+from ..cese_documentos import LectorPDFNoDisponible, autorizar_documento_cese, preparar_documento_cese, escribir_documento_cese, limpiar_documento_cese
 
 centros_blueprint = Blueprint('centros', __name__)
 
@@ -229,6 +229,8 @@ def actualizar_centro(id_centro):
             if not _parse_date(data.get('fecha_cese') or data.get('fecha_termino')):
                 raise ValueError('Indica una fecha de termino por cese valida.')
             preparado = preparar_documento_cese(request.files['documento_cese'])
+        except LectorPDFNoDisponible as error:
+            return jsonify(message=str(error)), 503
         except (ValueError, TypeError) as error:
             return jsonify(message=str(error)), 400
         # Solo bloquea centros, sin las relaciones eager con outer joins.

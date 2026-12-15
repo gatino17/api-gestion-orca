@@ -3,7 +3,7 @@ from flask import Blueprint, request, jsonify, send_file
 from datetime import datetime
 from werkzeug.utils import secure_filename
 from ..models import Cese, Centro, db
-from ..cese_documentos import autorizar_documento_cese, preparar_documento_cese, escribir_documento_cese, limpiar_documento_cese
+from ..cese_documentos import LectorPDFNoDisponible, autorizar_documento_cese, preparar_documento_cese, escribir_documento_cese, limpiar_documento_cese
 
 # Crear el blueprint
 ceses_blueprint = Blueprint('ceses', __name__)
@@ -77,6 +77,9 @@ def crear_cese_logic(data, file):
         limpiar_documento_cese(anterior_documento)
         return {"message": "Cese guardado exitosamente", "id_cese": nuevo_cese.id_cese}, 201 if creado else 200
 
+    except LectorPDFNoDisponible as e:
+        db.session.rollback()
+        return {"error": str(e)}, 503
     except ValueError as e:
         db.session.rollback()
         limpiar_documento_cese(nuevo_documento)

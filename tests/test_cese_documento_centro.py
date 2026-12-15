@@ -1,6 +1,7 @@
 import importlib
 import io
 import json
+import sys
 import unittest
 from datetime import date
 from pathlib import Path
@@ -85,6 +86,58 @@ class DocumentoCeseCentroTest(unittest.TestCase):
         self.assertEqual(response.json['id_cese'], id_cese)
         self.assertFalse(anterior.exists())
         self.assertTrue(self.ruta().exists())
+
+    def test_acepta_pdf_desde_ambas_paginas_si_solo_esta_instalado_pypdf2(self):
+        contenido = self.archivo(pdf=True)[0].getvalue()
+        with patch.dict(sys.modules, {'pypdf': None}):
+            response = self.actualizar(archivo=(io.BytesIO(contenido), 'respaldo.pdf'))
+            self.assertEqual(response.status_code, 200)
+            id_cese = self.registro().id_cese
+            response = self.client.post('/api/actas/ceses', data={
+                'centro_id': '1', 'fecha_cese': '2026-12-15',
+                'documento_cese': (io.BytesIO(contenido), 'respaldo.pdf'),
+            }, headers=self.headers)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(self.registro().id_cese, id_cese)
+        self.assertEqual(self.ruta().read_bytes(), contenido)
+
+    def test_si_faltan_lectores_informa_error_del_servidor_sin_cambiar_el_cese(self):
+        self.actualizar()
+        anterior = self.ruta()
+        contenido = self.archivo(pdf=True)[0].getvalue()
+        with patch.dict(sys.modules, {'pypdf': None, 'PyPDF2': None}), self.assertLogs(self.app.logger, level='ERROR'):
+            response = self.actualizar(archivo=(io.BytesIO(contenido), 'respaldo.pdf'), nombre='No guardar')
+            self.assertEqual(response.status_code, 503)
+            self.assertIn('servidor', response.json['message'])
+            response = self.client.post('/api/actas/ceses', data={
+                'centro_id': '1', 'fecha_cese': '2026-12-15',
+                'documento_cese': (io.BytesIO(contenido), 'respaldo.pdf'),
+            }, headers=self.headers)
+            self.assertEqual(response.status_code, 503)
+            self.assertIn('servidor', response.json['error'])
+        self.assertEqual(self.ruta(), anterior)
+        self.assertTrue(anterior.exists())
+        self.assertEqual(len(list(anterior.parent.iterdir())), 1)
+        self.assertEqual(fixture.db.session.get(fixture.models.Centro, 1).nombre, 'Centro actualizado')
+
+    def test_lector_alternativo_tambien_rechaza_pdf_invalido(self):
+        with patch.dict(sys.modules, {'pypdf': None}), self.assertLogs(self.app.logger, level='WARNING'):
+            response = self.actualizar(archivo=(io.BytesIO(b'%PDF-1.4\nno es un PDF'), 'falso.pdf'))
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(fixture.models.Cese.query.count(), 0)
+
+    def test_pdf_con_contrasena_sigue_rechazado(self):
+        for alternativo in (False, True):
+            stream = io.BytesIO()
+            writer = PdfWriter()
+            writer.add_blank_page(width=100, height=100)
+            writer.encrypt('clave-de-prueba')
+            writer.write(stream)
+            stream.seek(0)
+            with patch.dict(sys.modules, {'pypdf': None} if alternativo else {}):
+                response = self.actualizar(archivo=(stream, 'protegido.pdf'))
+            self.assertEqual(response.status_code, 400)
+        self.assertEqual(fixture.models.Cese.query.count(), 0)
 
     def test_estado_y_fecha_y_documento_se_guardan_juntos_con_tipos_json(self):
         response = self.actualizar(base_tierra=False, respaldo_adicional=True, cantidad_radares=3, valor_contrato=125.5)
