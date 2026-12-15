@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import re
 import shutil
@@ -334,12 +335,17 @@ def _normalizar_diagrama_logico(payload):
             'alto': round(alto, 3),
             'opacidad': round(opacidad, 2),
         })
-    return {
-        'version': 1,
-        'nodos': nodos_resultado,
-        'conexiones': conexiones_resultado,
-        'grupos': grupos_resultado,
-    }
+    resultado = {'version': 1, 'nodos': nodos_resultado, 'conexiones': conexiones_resultado, 'grupos': grupos_resultado}
+    if payload.get('lienzo') is not None:
+        try:
+            ancho = float(payload['lienzo']['ancho'])
+            alto = float(payload['lienzo']['alto'])
+            if not math.isfinite(ancho) or not math.isfinite(alto) or not 320 <= ancho <= 16000 or not 240 <= alto <= 16000:
+                raise ValueError()
+        except (TypeError, KeyError, ValueError, OverflowError):
+            raise ValueError('Las dimensiones del lienzo logico no son validas.') from None
+        resultado['lienzo'] = {'ancho': round(ancho), 'alto': round(alto)}
+    return resultado
 
 
 @diagramas_blueprint.route('/plantillas', methods=['GET'])

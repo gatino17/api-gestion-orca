@@ -3,6 +3,7 @@ from flask import Blueprint, request, jsonify, send_file
 from datetime import datetime
 from werkzeug.utils import secure_filename
 from ..models import Cese, Centro, db
+from ..cese_documentos import autorizar_documento_cese, preparar_documento_cese, escribir_documento_cese, limpiar_documento_cese
 
 # Crear el blueprint
 ceses_blueprint = Blueprint('ceses', __name__)
@@ -46,6 +47,7 @@ def get_ceses():
 # Crear un nuevo cese
 #@ceses_blueprint.route('/', methods=['POST'])
 def crear_cese_logic(data, file):
+    nuevo_documento = anterior_documento = None
     try:
         centro_id = data.get('centro_id')
         fecha_cese = data.get('fecha_cese')
@@ -53,29 +55,35 @@ def crear_cese_logic(data, file):
         if not centro_id or not fecha_cese:
             return {"error": "Faltan datos obligatorios"}, 400
 
-        if not Centro.query.get(centro_id):
+        preparado = None
+        if file:
+            permiso = autorizar_documento_cese('registrosdocumentos')
+            if permiso:
+                return {"error": permiso[0]}, permiso[1]
+            preparado = preparar_documento_cese(file)
+        fecha_cese = datetime.strptime(fecha_cese, '%Y-%m-%d').date()
+        if not Centro.query.with_entities(Centro.id_centro).filter_by(id_centro=centro_id).with_for_update(of=Centro).first():
             return {"error": "Centro no encontrado"}, 404
 
-        fecha_cese = datetime.strptime(fecha_cese, '%Y-%m-%d').date()
-        documento_path = None
-
-        if file and is_allowed_file(file.filename):
-            filename = f"{datetime.now().strftime('%Y%m%d%H%M%S')}_{secure_filename(file.filename)}"
-            documento_path = f"ceses_docs/{filename}"
-            file.save(os.path.join(UPLOAD_FOLDER, filename))
-
-        nuevo_cese = Cese(
-            centro_id=centro_id,
-            fecha_cese=fecha_cese,
-            documento_cese=documento_path
-        )
-
-        db.session.add(nuevo_cese)
+        # Reutiliza el registro automatico de Centros para esta misma fecha.
+        nuevo_cese = Cese.query.filter_by(centro_id=centro_id, fecha_cese=fecha_cese).order_by(Cese.id_cese.desc()).first()
+        creado = nuevo_cese is None
+        if creado:
+            nuevo_cese = Cese(centro_id=centro_id, fecha_cese=fecha_cese)
+            db.session.add(nuevo_cese)
+        if preparado:
+            nuevo_documento, anterior_documento = escribir_documento_cese(nuevo_cese, preparado)
         db.session.commit()
-        return {"message": "Cese creado exitosamente", "id_cese": nuevo_cese.id_cese}, 201
+        limpiar_documento_cese(anterior_documento)
+        return {"message": "Cese guardado exitosamente", "id_cese": nuevo_cese.id_cese}, 201 if creado else 200
 
+    except ValueError as e:
+        db.session.rollback()
+        limpiar_documento_cese(nuevo_documento)
+        return {"error": str(e)}, 400
     except Exception as e:
         db.session.rollback()
+        limpiar_documento_cese(nuevo_documento)
         return {"error": str(e)}, 500
 
 # Descargar el documento asociado a un cese

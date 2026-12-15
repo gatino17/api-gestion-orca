@@ -447,6 +447,23 @@ class Mantencion(db.Model):
             f"documento_mantencion='{self.documento_mantencion}', observacion='{self.observacion}')>"
         )
 
+# Referencias visuales de la instalacion, independientes de las actas manuales.
+class CentroImagenGeorreferencial(db.Model):
+    __tablename__ = 'centros_imagenes_georreferenciales'
+    __table_args__ = (
+        db.UniqueConstraint('centro_id', 'posicion', name='uq_centro_imagen_georreferencial_posicion'),
+        db.CheckConstraint('posicion IN (1, 2)', name='ck_centro_dos_imagenes_georreferenciales'),
+    )
+    id_imagen = db.Column(db.Integer, primary_key=True)
+    centro_id = db.Column(db.Integer, db.ForeignKey('centros.id_centro', ondelete='CASCADE'), nullable=False, index=True)
+    posicion = db.Column(db.Integer, nullable=False)
+    archivo = db.Column(db.String(40), nullable=False)
+    nombre = db.Column(db.String(200), nullable=False)
+    actualizado_por_id = db.Column(db.Integer, db.ForeignKey('users.id', ondelete='SET NULL'))
+    updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    centro = db.relationship('Centro', backref=db.backref('imagenes_georreferenciales', cascade='all, delete-orphan'))
+
+
 # Tabla instalaciones nuevas
 class InstalacionNueva(db.Model):
     __tablename__ = 'instalaciones_nuevas'

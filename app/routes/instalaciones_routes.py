@@ -5,9 +5,13 @@ from flask import Blueprint, request, jsonify, send_file
 from datetime import datetime
 from werkzeug.utils import secure_filename
 from ..models import InstalacionNueva, Centro, db
+from ..instalacion_imagenes import gestionar_imagenes, ver_imagen
 
 # Crear el blueprint
 instalaciones_blueprint = Blueprint('instalaciones', __name__)
+instalaciones_blueprint.add_url_rule('/centros/<int:centro_id>/imagenes-georreferenciales',
+    view_func=gestionar_imagenes, methods=['GET', 'PUT'])
+instalaciones_blueprint.add_url_rule('/centros/<int:centro_id>/imagenes-georreferenciales/<int:imagen_id>', view_func=ver_imagen)
 
 # Configuración para archivos
 ALLOWED_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.pdf'}

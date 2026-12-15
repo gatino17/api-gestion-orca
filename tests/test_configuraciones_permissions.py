@@ -1,4 +1,5 @@
 import importlib
+import json
 import sys
 import types
 import unittest
@@ -80,6 +81,27 @@ class ConfiguracionesPermissionsTest(unittest.TestCase):
         for role in ['tecnico', 'soporte', 'operaciones', 'finanzas', 'sin_permisos']:
             self.assertNotIn('configuraciones', permissions.get_pages_for_role_name(role))
         self.assertIn('configuraciones', permissions.get_pages_for_role_name('editor_planos'))
+
+    def test_guarda_y_duplica_las_dimensiones_del_lienzo_logico(self):
+        plantilla_id = self.create().json['plantilla']['id']
+        contenido = {'nodos': [{'id': 'switch', 'nombre': 'Switch', 'x': 25, 'y': 50}], 'lienzo': {'ancho': 2560, 'alto': 1440}}
+        response = self.client.put(f'/api/diagramas/plantillas/{plantilla_id}/contenido', json={'diagrama_logico': contenido}, headers=self.headers('admin'))
+        self.assertEqual(response.status_code, 200)
+        guardado = json.loads(response.json['plantilla']['diagrama_logico_json'])
+        self.assertEqual(guardado['lienzo'], contenido['lienzo'])
+        self.assertEqual((guardado['nodos'][0]['x'], guardado['nodos'][0]['y']), (25, 50))
+        copia = self.client.post(f'/api/diagramas/plantillas/{plantilla_id}/duplicar', json={'nombre': 'Copia', 'alcance': 'general'}, headers=self.headers('admin'))
+        self.assertEqual(copia.status_code, 201)
+        self.assertEqual(json.loads(copia.json['plantilla']['diagrama_logico_json'])['lienzo'], contenido['lienzo'])
+
+    def test_rechaza_dimensiones_invalidas_y_acepta_plantillas_anteriores(self):
+        plantilla_id = self.create().json['plantilla']['id']
+        url = f'/api/diagramas/plantillas/{plantilla_id}/contenido'
+        for lienzo in [{}, {'ancho': 0, 'alto': 500}, {'ancho': 2000, 'alto': float('inf')}, {'ancho': 20000, 'alto': 1000}, []]:
+            response = self.client.put(url, json={'diagrama_logico': {'nodos': [], 'lienzo': lienzo}}, headers=self.headers('admin'))
+            self.assertEqual(response.status_code, 400)
+        response = self.client.put(url, json={'diagrama_logico': {'nodos': []}}, headers=self.headers('admin'))
+        self.assertEqual(response.status_code, 200)
 
     def test_admin_can_assign_and_revoke_configuraciones_through_roles(self):
         response = self.client.post('/api/roles/', json={'nombre': 'dibujante', 'paginas': ['configuraciones']}, headers=self.headers('admin'))

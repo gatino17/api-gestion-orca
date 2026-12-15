@@ -1,8 +1,10 @@
 from datetime import datetime, date
+import json
 from flask import Blueprint, request, jsonify
 from sqlalchemy import asc, desc, func
 from ..models import Centro,  Cliente, RazonSocial, EquiposIP, ConexionesEspeciales, InstalacionNueva, User, Cese
 from ..database import db
+from ..cese_documentos import autorizar_documento_cese, preparar_documento_cese, escribir_documento_cese, limpiar_documento_cese
 
 centros_blueprint = Blueprint('centros', __name__)
 
@@ -20,7 +22,7 @@ def _parse_date(value):
         return None
 
 
-def _sincronizar_instalacion(centro_id, fecha):
+def _sincronizar_instalacion(centro_id, fecha, confirmar=True):
     if not fecha:
         return
     instalacion = (
@@ -41,7 +43,8 @@ def _sincronizar_instalacion(centro_id, fecha):
             observacion="Sincronizado automaticamente desde Centros"
         )
         db.session.add(nueva)
-    db.session.commit()
+    if confirmar:
+        db.session.commit()
 
 
 def _registrar_cese_automatico(centro, data, estado_anterior):
@@ -68,19 +71,19 @@ def _registrar_cese_automatico(centro, data, estado_anterior):
     if era_cese and ultimo_cese:
         if ultimo_cese.fecha_cese != fecha_cese:
             ultimo_cese.fecha_cese = fecha_cese
-        return
+        return ultimo_cese
 
     # Si no estaba en cese, evita duplicado exacto.
     if ultimo_cese and ultimo_cese.fecha_cese == fecha_cese:
-        return
+        return ultimo_cese
 
-    db.session.add(
-        Cese(
+    nuevo_cese = Cese(
             centro_id=centro.id_centro,
             fecha_cese=fecha_cese,
             documento_cese=None
         )
-    )
+    db.session.add(nuevo_cese)
+    return nuevo_cese
 
 # Ruta para obtener todos los centros
 @centros_blueprint.route('/', methods=['GET'])
@@ -125,6 +128,11 @@ def get_centros():
         page = paginated_result.page
         pages = paginated_result.pages
 
+    ceses_actuales = {}
+    if centros:
+        for cese in Cese.query.filter(Cese.centro_id.in_([c.id_centro for c in centros])).order_by(Cese.fecha_cese.desc(), Cese.id_cese.desc()).all():
+            ceses_actuales.setdefault(cese.centro_id, cese)
+
     # Construcción de la respuesta JSON
     centros_data = [{
         'id': centro.id_centro,
@@ -133,6 +141,8 @@ def get_centros():
         'fecha_instalacion': centro.fecha_instalacion,
         'fecha_activacion': centro.fecha_activacion,
         'fecha_termino': centro.fecha_termino,
+        'cese_documento': ('/api/filtro/documento/Ceses/' + str(ceses_actuales[centro.id_centro].id_cese)
+                           if (centro.estado or '').strip().lower() == 'cese' and centro.id_centro in ceses_actuales and ceses_actuales[centro.id_centro].documento_cese else None),
         'cliente_id': centro.cliente_id,
         'razon_social_id': centro.razon_social_id,
         'cliente': centro.cliente.nombre if centro.cliente else "N/A",
@@ -203,12 +213,34 @@ def crear_centro():
 
 @centros_blueprint.route('/<int:id_centro>', methods=['PUT'])
 def actualizar_centro(id_centro):
-    data = request.get_json()
+    preparado = None
+    if request.mimetype == 'multipart/form-data':
+        try:
+            data = json.loads(request.form.get('datos_centro', 'null'))
+            if not isinstance(data, dict):
+                raise ValueError('Datos de centro invalidos.')
+            if set(request.files) != {'documento_cese'} or len(request.files.getlist('documento_cese')) != 1:
+                raise ValueError('Adjunta un solo documento de cese.')
+            permiso = autorizar_documento_cese('centros')
+            if permiso:
+                return jsonify(message=permiso[0]), permiso[1]
+            if (data.get('estado') or '').strip().lower() != 'cese':
+                raise ValueError('El documento solo puede adjuntarse si el centro esta en cese.')
+            if not _parse_date(data.get('fecha_cese') or data.get('fecha_termino')):
+                raise ValueError('Indica una fecha de termino por cese valida.')
+            preparado = preparar_documento_cese(request.files['documento_cese'])
+        except (ValueError, TypeError) as error:
+            return jsonify(message=str(error)), 400
+        # Solo bloquea centros, sin las relaciones eager con outer joins.
+        Centro.query.with_entities(Centro.id_centro).filter_by(id_centro=id_centro).with_for_update(of=Centro).first()
+    else:
+        data = request.get_json()
     centro = Centro.query.get(id_centro)
 
     if not centro:
         return jsonify({"message": "Centro no encontrado"}), 404
 
+    nuevo_documento = anterior_documento = None
     # Validacion de cliente_id y razon_social_id
     try:
         estado_anterior = centro.estado
@@ -245,17 +277,21 @@ def actualizar_centro(id_centro):
         if 'es_central' in data:
             centro.es_central = bool(data.get('es_central'))
 
-        _registrar_cese_automatico(centro, data, estado_anterior)
+        cese = _registrar_cese_automatico(centro, data, estado_anterior)
+        if preparado:
+            nuevo_documento, anterior_documento = escribir_documento_cese(cese, preparado)
 
-        # Guardado en la base de datos
-        db.session.commit()
         fecha_sync = nueva_fecha_instalacion or centro.fecha_instalacion
         if fecha_sync:
-            _sincronizar_instalacion(centro.id_centro, fecha_sync)
+            _sincronizar_instalacion(centro.id_centro, fecha_sync, confirmar=False)
+        # Centro, fecha y documento quedan confirmados en una sola transaccion.
+        db.session.commit()
+        limpiar_documento_cese(anterior_documento)
         return jsonify({"message": "Centro actualizado exitosamente"}), 200
 
     except Exception as e:
         db.session.rollback()
+        limpiar_documento_cese(nuevo_documento)
         print(f"Error al actualizar el centro {id_centro}: {e}")
         return jsonify({"message": f"Error al actualizar el centro: {str(e)}"}), 500
 

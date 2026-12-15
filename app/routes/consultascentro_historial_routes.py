@@ -1,6 +1,7 @@
 from flask import Blueprint, jsonify, request, send_file
 from ..models import Cliente, Centro, Levantamiento, InstalacionNueva, Mantencion, Traslado, Cese, Retiro, EquiposIP, Soporte, Inventario
 from ..database import db
+from ..instalacion_imagenes import imagenes_centro
 from ..mantencion_intervenciones import intervenciones_por_centro
 
 
@@ -168,7 +169,8 @@ def obtener_historial_centro(centro_id):
             } for inv in Inventario.query.filter_by(centro_id=centro_id).all()
         ]
 
-        return jsonify({"centro": centro_info, "historial": historial, "equipos_ip": datos_ip, "inventario": inventario}), 200
+        return jsonify({"centro": centro_info, "historial": historial, "equipos_ip": datos_ip, "inventario": inventario,
+                        "imagenes_georreferenciales": imagenes_centro(centro_id)}), 200
 
     except Exception as e:
         return jsonify({"error": str(e)}), 500
