@@ -2,7 +2,7 @@ from datetime import datetime, date
 import json
 from flask import Blueprint, request, jsonify
 from sqlalchemy import asc, desc, func
-from ..models import Centro,  Cliente, RazonSocial, EquiposIP, ConexionesEspeciales, InstalacionNueva, User, Cese
+from ..models import Centro,  Cliente, RazonSocial, EquiposIP, ConexionesEspeciales, InstalacionNueva, User, Cese, Soporte
 from ..database import db
 from ..cese_documentos import LectorPDFNoDisponible, autorizar_documento_cese, preparar_documento_cese, escribir_documento_cese, limpiar_documento_cese
 
@@ -133,6 +133,23 @@ def get_centros():
         for cese in Cese.query.filter(Cese.centro_id.in_([c.id_centro for c in centros])).order_by(Cese.fecha_cese.desc(), Cese.id_cese.desc()).all():
             ceses_actuales.setdefault(cese.centro_id, cese)
 
+    primeros_soportes = {}
+    historial_operativo = {}
+    incluir_historial = request.args.get('incluir_historial_operativo') == '1'
+    if incluir_historial and centros:
+        primeros_soportes = dict(db.session.query(Soporte.centro_id, func.min(Soporte.fecha_soporte))
+                                 .filter(Soporte.centro_id.in_([c.id_centro for c in centros]))
+                                 .group_by(Soporte.centro_id).all())
+        for centro in centros:
+            ultimo_cese = ceses_actuales.get(centro.id_centro)
+            fecha_cese = None
+            if (centro.estado or '').strip().lower() in ('cese', 'inactivo'):
+                fecha_cese = centro.fecha_termino or (ultimo_cese.fecha_cese if ultimo_cese else None)
+            historial_operativo[centro.id_centro] = {
+                'fecha_primer_soporte': primeros_soportes.get(centro.id_centro),
+                'fecha_cese': fecha_cese.isoformat() if fecha_cese else None,
+            }
+
     # Construcción de la respuesta JSON
     centros_data = [{
         'id': centro.id_centro,
@@ -158,7 +175,8 @@ def get_centros():
         'respaldo_adicional': "Sí" if centro.respaldo_adicional else "No",
         'valor_contrato': str(centro.valor_contrato),
         'es_central': bool(centro.es_central),
-        'created_at': centro.created_at
+        'created_at': centro.created_at,
+        **historial_operativo.get(centro.id_centro, {})
     } for centro in centros]
 
     # Respuesta JSON
