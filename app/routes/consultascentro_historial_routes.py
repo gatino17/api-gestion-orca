@@ -68,6 +68,7 @@ def obtener_historial_centro(centro_id):
             "id_centro": centro.id_centro,
             "nombre": centro.nombre,
             "ubicacion": centro.ubicacion,
+            "area": centro.area,
             "nombre_ponton": centro.nombre_ponton,
             "estado": centro.estado,
             "valor_contrato": centro.valor_contrato,
