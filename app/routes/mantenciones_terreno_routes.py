@@ -5,6 +5,7 @@ import re
 from flask import Blueprint, jsonify, request
 
 from ..database import db
+from ..bodega_eventos import registrar_cambios_bodega
 from ..reservas_equipos import reserva_activa
 from ..equipo_revision_trazabilidad import preparar_ip, aplicar_reserva
 from ..socketio_ext import emit_inventario_event
@@ -14,6 +15,7 @@ from ..models import Armado, ArmadoCajaMovimiento, CambioEquipoMantencion, Centr
 
 
 mantenciones_terreno_blueprint = Blueprint('mantenciones_terreno', __name__)
+registrar_cambios_bodega(mantenciones_terreno_blueprint, 'mantenciones')
 
 
 def _parse_date(value):

@@ -74,6 +74,15 @@ class ConfiguracionesPermissionsTest(unittest.TestCase):
     def create(self, role='admin'):
         return self.client.post('/api/diagramas/plantillas', data={'nombre': 'Plano original', 'alcance': 'general'}, headers=self.headers(role))
 
+    def test_inicio_bodega_se_puede_asignar_a_un_rol_personalizado(self):
+        catalog = self.client.get('/api/roles/pages').get_json()
+        self.assertIn({'key': 'inicio_bodega', 'label': 'Inicio Bodega', 'route': '/inicio-bodega'}, catalog)
+        self.assertIn('inicio_bodega', permissions.get_pages_for_role_name('admin'))
+        self.assertNotIn('inicio_bodega', permissions.get_pages_for_role_name('tecnico'))
+        response = self.client.post('/api/roles/', json={'nombre': 'encargado_bodega', 'paginas': ['inicio_bodega', 'bodega_retiros', 'inventario_bodega']}, headers=self.headers('admin'))
+        self.assertEqual(response.status_code, 201)
+        self.assertIn('inicio_bodega', permissions.get_pages_for_role_name('encargado_bodega'))
+
     def test_catalog_and_defaults_preserve_admin_only_until_granted(self):
         catalog = self.client.get('/api/roles/pages').get_json()
         self.assertIn({'key': 'configuraciones', 'label': 'Configuraciones', 'route': '/configuraciones'}, catalog)

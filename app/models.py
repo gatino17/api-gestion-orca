@@ -213,6 +213,7 @@ class Actividad(db.Model):
     tecnico_ayudante = db.Column(db.Integer, db.ForeignKey('encargados.id_encargado'))
     tiempo_en_dar_solucion = db.Column(db.Integer)
     estado = db.Column(db.String(50))
+    fecha_cancelacion = db.Column(db.DateTime, nullable=True)
     
     # Referencias a centros
     centro_id = db.Column(db.Integer, db.ForeignKey('centros.id_centro'))
@@ -951,6 +952,7 @@ class RetiroTerreno(db.Model):
     id_retiro_terreno = db.Column(db.Integer, primary_key=True, autoincrement=True)
     centro_id = db.Column(db.BigInteger, db.ForeignKey('centros.id_centro', ondelete="CASCADE"), nullable=False, index=True)
     fecha_retiro = db.Column(db.Date, nullable=False, index=True)
+    fecha_salida = db.Column(db.Date, nullable=True)
     tipo_retiro = db.Column(db.String(20), nullable=False, default='parcial')  # parcial | completo
     estado_logistico = db.Column(db.String(30), nullable=False, default='retirado_centro')  # retirado_centro | en_transito | en_bodega
     estado_edicion = db.Column(db.String(30), nullable=False, default='finalizado')  # finalizado | edicion_solicitada | edicion_autorizada | edicion_rechazada

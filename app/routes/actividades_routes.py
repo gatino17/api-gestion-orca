@@ -9,6 +9,7 @@ from datetime import date
 from ..database import db
 from ..socketio_ext import emit_actividad_event
 from ..asignacion_correo import notificar_asignacion, usuario_para_aviso
+from ..actividades_cancelacion import fechas_cancelacion, registrar_cancelacion
 
 actividades_blueprint = Blueprint('actividades', __name__)
 JWT_KEYS = ["remoto753524"]
@@ -78,6 +79,7 @@ def _serialize_actividad(actividad, fechas_instalacion=None):
         "tecnico_ayudante": actividad.tecnico_ayudante,
         "tiempo_en_dar_solucion": actividad.tiempo_en_dar_solucion,
         "estado": actividad.estado,
+        **fechas_cancelacion(actividad),
         "centro_id": actividad.centro_id,
         "soporte_id": actividad.soporte_id,
         "armado_id": actividad.vinculo_instalacion.armado_id if actividad.vinculo_instalacion else None,
@@ -308,6 +310,7 @@ def crear_actividad():
     except ValueError as exc:
         db.session.rollback()
         return jsonify({'message': str(exc)}), 400
+    registrar_cancelacion(nueva_actividad)
     db.session.add(nueva_actividad)
     db.session.commit()
     emit_actividad_event("actividad_updated", {
@@ -402,6 +405,7 @@ def actualizar_actividad(id_actividad):
         return jsonify({'message': str(exc)}), 400
     actividad = Actividad.query.get_or_404(id_actividad)
 
+    estado_anterior = actividad.estado
     actividad.nombre_actividad = data.get('nombre_actividad', actividad.nombre_actividad)
     actividad.fecha_reclamo = data.get('fecha_reclamo', actividad.fecha_reclamo)
     actividad.fecha_inicio = data.get('fecha_inicio', actividad.fecha_inicio)
@@ -432,6 +436,7 @@ def actualizar_actividad(id_actividad):
     except ValueError as exc:
         db.session.rollback()
         return jsonify({'message': str(exc)}), 400
+    registrar_cancelacion(actividad, estado_anterior)
     if not actividad.fecha_termino:
         db.session.flush()
         db.session.expire(actividad, ['vinculo_instalacion'])
@@ -446,7 +451,7 @@ def actualizar_actividad(id_actividad):
         "centro_id": actividad.centro_id,
         "soporte_id": actividad.soporte_id,
     })
-    resultado = {"message": "Actividad actualizada exitosamente"}
+    resultado = {"message": "Actividad actualizada exitosamente", **fechas_cancelacion(actividad)}
     if usuario_aviso:
         resultado['aviso_correo'] = notificar_asignacion(actividad, 'actividad', usuario_aviso)
     return jsonify(resultado), 200

@@ -4,12 +4,14 @@ import json
 import jwt
 
 from ..database import db
+from ..bodega_eventos import registrar_cambios_bodega
 from ..models import ActaEntrega, Armado, ArmadoCajaMovimiento, Centro, User
 from ..socketio_ext import emit_armado_event
 from ..armado_seguimiento import notificar_cambio_informe, completar_termino_desde_informe
 
 
 actas_entrega_blueprint = Blueprint('actas_entrega', __name__)
+registrar_cambios_bodega(actas_entrega_blueprint, 'instalaciones')
 
 
 def _usuario_actual_desde_token():

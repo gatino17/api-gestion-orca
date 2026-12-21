@@ -19,6 +19,10 @@ def ensure_mantenciones_campos_schema(engine):
     return _ensure_columnas(engine, COLUMNAS_CONEXION + (('trabajo_pendiente', 'TEXT'),), 'mantenciones_terreno')
 
 
+def ensure_retiros_campos_schema(engine):
+    return _ensure_columnas(engine, (('fecha_salida', 'DATE'),), 'retiros_terreno')
+
+
 def _ensure_columnas(engine, columnas, tabla='permisos_trabajo'):
     with engine.begin() as connection:
         postgres = connection.dialect.name == 'postgresql'

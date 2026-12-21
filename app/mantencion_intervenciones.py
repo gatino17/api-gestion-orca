@@ -52,6 +52,7 @@ def intervenciones_por_centro(centro_ids):
             'id_soporte': soporte.id_soporte, 'tipo': soporte.tipo,
             'fecha_mantencion': soporte.fecha_soporte.isoformat() if soporte.fecha_soporte else None,
             'problema': soporte.problema, 'solucion': soporte.solucion, 'estado': soporte.estado,
+            'fecha_cierre': soporte.fecha_cierre.isoformat() if soporte.fecha_cierre else None,
             'cambio_equipo': soporte.cambio_equipo, 'equipo_cambiado': soporte.equipo_cambiado,
             'documentos': docs, 'falta_documento': not any(d['disponible'] for d in docs),
         })

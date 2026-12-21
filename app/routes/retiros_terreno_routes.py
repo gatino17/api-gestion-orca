@@ -4,10 +4,13 @@ import jwt
 from flask import Blueprint, jsonify, request
 
 from ..database import db
+from ..bodega_eventos import registrar_cambios_bodega
+from ..retiros_campos import fecha_salida_retiro
 from ..models import Centro, EquiposIP, RetiroTerreno, RetiroTerrenoEquipo, User
 
 
 retiros_terreno_blueprint = Blueprint('retiros_terreno', __name__)
+registrar_cambios_bodega(retiros_terreno_blueprint, 'retiros')
 SECRET_KEY = "remoto753524"
 
 
@@ -69,6 +72,7 @@ def _serialize_retiro(item: RetiroTerreno):
         "id_retiro_terreno": item.id_retiro_terreno,
         "centro_id": item.centro_id,
         "fecha_retiro": item.fecha_retiro.isoformat() if item.fecha_retiro else None,
+        "fecha_salida": item.fecha_salida.isoformat() if item.fecha_salida else None,
         "tipo_retiro": item.tipo_retiro,
         "estado_logistico": item.estado_logistico,
         "estado_edicion": item.estado_edicion or "finalizado",
@@ -208,6 +212,10 @@ def crear_retiro_terreno():
         fecha_retiro = _parse_date(data.get("fecha_retiro"))
         if not centro_id or not fecha_retiro:
             return jsonify({"error": "centro_id y fecha_retiro son requeridos"}), 400
+        try:
+            fecha_salida = fecha_salida_retiro(data, fecha_retiro)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
 
         centro = Centro.query.get(centro_id)
         if not centro:
@@ -221,6 +229,7 @@ def crear_retiro_terreno():
         item = RetiroTerreno(
             centro_id=centro_id,
             fecha_retiro=fecha_retiro,
+            fecha_salida=fecha_salida,
             tipo_retiro=str(data.get("tipo_retiro") or "parcial"),
             estado_logistico=str(data.get("estado_logistico") or "retirado_centro"),
             estado_edicion="finalizado",
@@ -273,6 +282,11 @@ def actualizar_retiro_terreno(id_retiro_terreno):
             if not fecha_retiro:
                 return jsonify({"error": "fecha_retiro invalida"}), 400
             item.fecha_retiro = fecha_retiro
+
+        try:
+            item.fecha_salida = fecha_salida_retiro(data, item.fecha_retiro, item.fecha_salida)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
 
         for campo in [
             "tipo_retiro",

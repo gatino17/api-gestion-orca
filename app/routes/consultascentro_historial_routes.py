@@ -142,6 +142,8 @@ def obtener_historial_centro(centro_id):
                     "problema": s.problema,
                     "tipo": s.tipo,
                     "fecha_soporte": s.fecha_soporte,
+                    "fecha_cierre": s.fecha_cierre.isoformat() if s.fecha_cierre else None,
+                    "estado": s.estado,
                     "solucion": s.solucion,
                     "cambio_equipo": s.cambio_equipo,
                     "equipo_cambiado": s.equipo_cambiado

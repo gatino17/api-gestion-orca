@@ -71,6 +71,28 @@ class IntervencionesTest(unittest.TestCase):
     def datos(self):
         return self.client.get('/api/intervenciones-mantencion/centros/1').get_json()
 
+    def test_historial_incluye_cierre_sin_confundirlo_con_fecha_del_reporte(self):
+        soporte = db.session.get(models.Soporte, 3)
+        soporte.solucion = 'Reparacion remota'
+        soporte.estado = 'resuelto'
+        soporte.fecha_cierre = date(2026, 11, 27)
+        terreno = db.session.get(models.Soporte, 1)
+        terreno.solucion = 'Reparacion en terreno'
+        terreno.estado = 'resuelto'
+        terreno.fecha_cierre = date(2026, 11, 26)
+        db.session.commit()
+        response = self.client.get('/api/consultas_centro/centro_historial/1')
+        self.assertEqual(response.status_code, 200, response.get_json())
+        historial = response.get_json()['historial']
+        remoto = next(s for s in historial['soportes'] if s['id_soporte'] == 3)
+        self.assertEqual(remoto['fecha_cierre'], '2026-11-27')
+        self.assertEqual(remoto['estado'], 'resuelto')
+        self.assertNotEqual(remoto['fecha_soporte'], remoto['fecha_cierre'])
+        intervencion = next(s for s in historial['intervenciones_mantencion'] if s.get('id_soporte') == 1)
+        self.assertEqual(intervencion['fecha_cierre'], '2026-11-26')
+        pendiente = next(s for s in historial['soportes'] if s['id_soporte'] == 2)
+        self.assertIsNone(pendiente['fecha_cierre'])
+
     def link(self, tipo='manual', did=11, soporte=1, headers=None):
         return self.client.post('/api/intervenciones-mantencion/soportes/%s/documentos' % soporte,
                                 json={'tipo': tipo, 'documento_id': did}, headers=self.headers if headers is None else headers)
