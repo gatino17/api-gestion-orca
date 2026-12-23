@@ -4,6 +4,9 @@ from ..models import ArmadoCajaMovimiento
 from ..database import db
 from ..socketio_ext import emit_armado_event, emit_actividad_event
 from ..asignacion_correo import notificar_asignacion, usuario_para_aviso
+from ..armado_destino import CambioDestinoError, cambiar_destino, preparar_cambio, serializar_cambio
+from ..armado_devolucion import DEVUELTO, preparar_devolucion, recibir_completo, serializar_devolucion
+from ..models import ArmadoDevolucion, BodegaMaterialDevuelto
 from datetime import datetime
 from collections import defaultdict
 from types import SimpleNamespace
@@ -20,6 +23,37 @@ from ..armado_seguimiento import (hoy_chile, resumen_despacho, puede_confirmar_i
                                 instalacion_desde_informe)
 
 armados_blueprint = Blueprint('armados', __name__)
+
+
+@armados_blueprint.before_request
+def proteger_armado_devuelto():
+    if request.method not in {'POST', 'PUT', 'PATCH', 'DELETE'}:
+        return None
+    if request.endpoint == 'armados.cambiar_destino_armado':
+        return None  # This operation locks both centers in ascending order itself.
+    argumentos = request.view_args or {}
+    datos = request.get_json(silent=True)
+    armado_id = argumentos.get('id_armado') or (datos.get('armado_id') if isinstance(datos, dict) else None)
+    if not armado_id and argumentos.get('id_guia_salida'):
+        guia = db.session.get(ArmadoGuiaSalida, argumentos['id_guia_salida'])
+        armado_id = guia.armado_id if guia else None
+    if armado_id:
+        try:
+            armado_id = int(armado_id)
+        except (TypeError, ValueError):
+            return jsonify({'message': 'armado_id invalido.'}), 400
+        armado = db.session.get(Armado, armado_id)
+        if armado:
+            # Same lock order as destination changes and physical receipts.
+            Centro.query.filter_by(id_centro=armado.centro_id).with_for_update(of=Centro).first()
+            armado = Armado.query.filter_by(id_armado=armado_id).populate_existing().with_for_update(of=Armado).first()
+            if armado.estado == DEVUELTO and request.endpoint != 'armados.devolver_armado_completo':
+                return jsonify({'message': 'El armado fue devuelto a bodega y es solo historial.'}), 409
+    if isinstance(datos, dict) and datos.get('estado') == DEVUELTO:
+        return jsonify({'message': 'Usa Devolver a bodega y confirma su recepcion fisica.'}), 400
+    return None
+
+
 SECRET_KEY = "remoto753524"
 EQUIPOS_MIGRADOS_A_MATERIALES = {"bandeja rack - tornillos"}
 EQUIPOS_POR_CANTIDAD = {
@@ -517,6 +551,8 @@ def listar_armados():
     )
     if estado:
         query = query.filter(Armado.estado == estado)
+    elif request.args.get('incluir_devueltos') != '1':
+        query = query.filter(Armado.estado != DEVUELTO)
     if tecnico_id:
         armados_activos_subq = (
             db.session.query(ArmadoParticipacion.armado_id)
@@ -590,6 +626,7 @@ def listar_armados():
     )
 
     instalaciones = {item.armado_id: item for item in ArmadoInstalacionConfirmada.query.filter(ArmadoInstalacionConfirmada.armado_id.in_(armado_ids)).all()}
+    devoluciones = {d.armado_id: d for d in ArmadoDevolucion.query.filter(ArmadoDevolucion.armado_id.in_(armado_ids)).all()}
     guias_por_armado = defaultdict(list)
     for guia in ArmadoGuiaSalida.query.filter(ArmadoGuiaSalida.armado_id.in_(armado_ids)).all():
         guias_por_armado[guia.armado_id].append(guia)
@@ -651,6 +688,10 @@ def listar_armados():
 
         equipos_centro = equipos_por_centro.get(centro_id_actual, [])
         materiales_armado = materiales_por_armado.get(armado_id, [])
+        if armado_id in devoluciones:
+            original = json.loads(devoluciones[armado_id].detalle_json)['original']
+            equipos_centro = [SimpleNamespace(**e) for e in original['equipos']]
+            materiales_armado = [SimpleNamespace(**m) for m in original['materiales']]
         resumen_armado = construir_resumen_armado_equipos_desde_lista(equipos_centro, materiales_armado)
         detalle_pendientes = construir_detalle_pendientes_armado_desde_lista(equipos_centro, materiales_armado)
 
@@ -703,7 +744,9 @@ def listar_armados():
             },
             "check_tecnico_fecha": armado.check_tecnico_fecha,
             "observacion": armado.observacion,
-            "total_cajas": total_cajas,
+            "total_cajas": 0 if armado.estado == DEVUELTO else total_cajas,
+            "total_cajas_originales": json.loads(devoluciones[armado_id].detalle_json)['total_bultos'] if armado_id in devoluciones else total_cajas,
+            "devolucion": {k: v for k, v in serializar_devolucion(devoluciones[armado_id]).items() if k != 'detalle'} if armado_id in devoluciones else None,
             "armado_total_equipos": resumen_armado["total"],
             "armado_equipos_con_serie": resumen_armado["con_serie"],
             "armado_equipos_no_aplica": resumen_armado["no_aplica"],
@@ -1153,13 +1196,111 @@ def eliminar_guia_salida_por_id(id_guia_salida):
     emitir_actualizacion_armado(armado_id, "guia_salida")
     return jsonify({"message": "Guia de salida eliminada"}), 200
 
+def _usuario_cambio_destino():
+    usuario = usuario_actual_desde_token()
+    if not usuario:
+        return None, (jsonify({'message': 'Debes iniciar sesion.'}), 401)
+    if normalizar_texto(usuario.rol) not in {'admin', 'superadmin', 'operaciones'}:
+        return None, (jsonify({'message': 'Solo administracion y operaciones pueden cambiar el destino.'}), 403)
+    return usuario, None
+
+
+def _usuario_devolucion():
+    usuario = usuario_actual_desde_token()
+    if not usuario:
+        return None, (jsonify({'message': 'Debes iniciar sesion.'}), 401)
+    if normalizar_texto(usuario.rol) not in {'admin', 'superadmin', 'inventario', 'bodega', 'operaciones', 'almacen', 'logistica', 'logistico'}:
+        return None, (jsonify({'message': 'No tienes permiso para recibir armados en bodega.'}), 403)
+    return usuario, None
+
+
+@armados_blueprint.route('/<int:id_armado>/devolucion-bodega', methods=['GET'])
+def consultar_devolucion_armado(id_armado):
+    _, error = _usuario_devolucion()
+    if error:
+        return error
+    return jsonify(preparar_devolucion(Armado.query.get_or_404(id_armado))), 200
+
+
+@armados_blueprint.route('/<int:id_armado>/devolucion-bodega', methods=['POST'])
+def devolver_armado_completo(id_armado):
+    usuario, error = _usuario_devolucion()
+    if error:
+        return error
+    try:
+        devolucion = recibir_completo(id_armado, request.get_json(silent=True), usuario)
+        resultado = serializar_devolucion(devolucion)
+        db.session.commit()
+    except CambioDestinoError as exc:
+        db.session.rollback()
+        return jsonify({'message': str(exc)}), exc.status
+    except SQLAlchemyError:
+        db.session.rollback()
+        current_app.logger.exception('Error en devolucion del armado %s', id_armado)
+        return jsonify({'message': 'No se pudo registrar la recepcion. No se guardaron cambios.'}), 500
+    emitir_actualizacion_armado(id_armado, 'devolucion_bodega')
+    from ..socketio_ext import emit_inventario_event
+    evento = {'tipo': 'devolucion_armado', 'armado_id': id_armado,
+              'ids_bodega_equipo': [e['bodega_equipo_id'] for e in resultado['detalle']['equipos_recibidos']]}
+    emit_inventario_event('inventario_updated', evento)
+    emit_inventario_event('revision_updated', evento)
+    return jsonify({'message': 'Devolucion completa recibida en bodega.', 'devolucion': resultado}), 200
+
+
+@armados_blueprint.route('/materiales-devueltos', methods=['GET'])
+def listar_materiales_devueltos():
+    _, error = _usuario_devolucion()
+    if error:
+        return error
+    filas = db.session.query(BodegaMaterialDevuelto, ArmadoDevolucion).join(
+        ArmadoDevolucion, BodegaMaterialDevuelto.devolucion_id == ArmadoDevolucion.id_devolucion
+    ).order_by(ArmadoDevolucion.fecha.desc(), BodegaMaterialDevuelto.nombre).all()
+    return jsonify([dict(id_material_bodega=m.id_material_bodega, nombre=m.nombre, cantidad=float(m.cantidad),
+                         estado=m.estado, ubicacion=m.ubicacion, armado_id=d.armado_id, centro=d.centro_nombre,
+                         fecha=d.fecha.isoformat() + 'Z', recibido_por=d.recibido_por_nombre) for m, d in filas]), 200
+
+
+@armados_blueprint.route('/<int:id_armado>/destino', methods=['GET'])
+def consultar_destino_armado(id_armado):
+    _, error = _usuario_cambio_destino()
+    if error:
+        return error
+    armado = Armado.query.get_or_404(id_armado)
+    return jsonify(preparar_cambio(armado)), 200
+
+
+@armados_blueprint.route('/<int:id_armado>/cambiar-destino', methods=['POST'])
+def cambiar_destino_armado(id_armado):
+    usuario, error = _usuario_cambio_destino()
+    if error:
+        return error
+    try:
+        cambio = cambiar_destino(id_armado, request.get_json(silent=True), usuario)
+        resultado = serializar_cambio(cambio)
+        db.session.commit()
+    except CambioDestinoError as exc:
+        db.session.rollback()
+        return jsonify({'message': str(exc)}), exc.status
+    except SQLAlchemyError:
+        db.session.rollback()
+        current_app.logger.exception('No se pudo cambiar el destino del armado %s', id_armado)
+        return jsonify({'message': 'No se pudo completar el traslado. No se guardaron cambios.'}), 500
+    emitir_actualizacion_armado(id_armado, 'cambio_destino')
+    from ..socketio_ext import emit_inventario_event
+    emit_inventario_event('revision_updated', {'tipo': 'cambio_destino_armado', 'armado_id': id_armado})
+    emit_inventario_event('inventario_updated', {'tipo': 'cambio_destino_armado', 'armado_id': id_armado})
+    return jsonify({'message': 'Armado trasladado completo al nuevo centro.', 'cambio': resultado}), 200
+
+
 @armados_blueprint.route('/<int:id_armado>', methods=['PUT'])
 def actualizar_armado(id_armado):
     data = request.json or {}
     armado = Armado.query.get_or_404(id_armado)
     estado_anterior = armado.estado
 
-    armado.centro_id = data.get('centro_id', armado.centro_id)
+    if 'centro_id' in data and str(data['centro_id']) != str(armado.centro_id):
+        return jsonify({'message': 'Usa Cambiar destino para trasladar el armado completo con sus equipos.'}), 409
+
     armado.tecnico_id = data.get('tecnico_id', armado.tecnico_id)
     armado.estado = data.get('estado', armado.estado)
 

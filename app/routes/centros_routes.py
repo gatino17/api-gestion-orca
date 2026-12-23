@@ -2,6 +2,8 @@ from datetime import datetime, date
 import json
 from flask import Blueprint, request, jsonify
 from sqlalchemy import asc, desc, func
+from sqlalchemy.exc import SQLAlchemyError
+from ..armado_destino import referencias_centro
 from ..models import Centro,  Cliente, RazonSocial, EquiposIP, ConexionesEspeciales, InstalacionNueva, User, Cese, Soporte
 from ..database import db
 from ..cese_documentos import LectorPDFNoDisponible, autorizar_documento_cese, preparar_documento_cese, escribir_documento_cese, limpiar_documento_cese
@@ -318,15 +320,24 @@ def actualizar_centro(id_centro):
 # Ruta para eliminar un centro
 @centros_blueprint.route('/<int:id_centro>', methods=['DELETE'])
 def eliminar_centro(id_centro):
-    centro = Centro.query.get(id_centro)
-
-    if not centro:
-        return jsonify({"message": "Centro no encontrado"}), 404
-
-    db.session.delete(centro)
-    db.session.commit()
-
-    return jsonify({"message": "Centro eliminado exitosamente"}), 200
+    try:
+        centro = Centro.query.filter_by(id_centro=id_centro).with_for_update(of=Centro).first()
+        if not centro:
+            return jsonify({"message": "Centro no encontrado"}), 404
+        referencias = referencias_centro(id_centro)
+        if referencias:
+            db.session.rollback()
+            etiquetas = {'actividades': 'actividades', 'soporte': 'soportes', 'equipos_ip': 'equipos',
+                         'armados': 'armados', 'conexiones_especiales': 'conexiones', 'instalaciones_nuevas': 'instalaciones'}
+            detalle = ', '.join(f"{r['total']} {etiquetas.get(r['tabla'], r['tabla'].replace('_', ' '))}" for r in referencias)
+            return jsonify({'message': 'No puedes eliminar este centro: conserva registros relacionados (' + detalle + '). Se debe conservar su historial.',
+                            'referencias': referencias}), 409
+        db.session.delete(centro)
+        db.session.commit()
+        return jsonify({"message": "Centro eliminado exitosamente"}), 200
+    except SQLAlchemyError:
+        db.session.rollback()
+        return jsonify({'message': 'No se pudo eliminar el centro. No se modificaron sus registros.'}), 409
 
 # Ruta para buscar detalle un centro equipos y team any
 @centros_blueprint.route('/detalles', methods=['GET'])

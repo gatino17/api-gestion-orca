@@ -1215,6 +1215,50 @@ class Armado(db.Model):
         )
 
 
+class ArmadoDevolucion(db.Model):
+    __tablename__ = 'armados_devoluciones'
+
+    id_devolucion = db.Column(db.Integer, primary_key=True)
+    armado_id = db.Column(db.Integer, nullable=False, unique=True)
+    centro_id = db.Column(db.BigInteger, nullable=False)
+    centro_nombre = db.Column(db.String(100), nullable=False)
+    cliente_nombre = db.Column(db.String(100), nullable=False)
+    motivo = db.Column(db.Text, nullable=False)
+    recibido_por_id = db.Column(db.Integer, nullable=False)
+    recibido_por_nombre = db.Column(db.String(120), nullable=False)
+    fecha = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    detalle_json = db.Column(db.Text, nullable=False)
+
+
+class BodegaMaterialDevuelto(db.Model):
+    __tablename__ = 'bodega_materiales_devueltos'
+
+    id_material_bodega = db.Column(db.Integer, primary_key=True)
+    devolucion_id = db.Column(db.Integer, db.ForeignKey('armados_devoluciones.id_devolucion'), nullable=False, index=True)
+    nombre = db.Column(db.String(200), nullable=False)
+    cantidad = db.Column(db.Numeric(10, 2), nullable=False)
+    estado = db.Column(db.String(30), nullable=False, default='Por revisar')
+    ubicacion = db.Column(db.String(120), nullable=False, default='Bodega central')
+
+
+class ArmadoCambioDestino(db.Model):
+    __tablename__ = 'armados_cambios_destino'
+
+    id_cambio = db.Column(db.Integer, primary_key=True)
+    # Snapshots deliberately have no FK: deleting an empty origin must not erase the audit.
+    armado_id = db.Column(db.Integer, nullable=False, index=True)
+    centro_origen_id = db.Column(db.BigInteger, nullable=False)
+    centro_destino_id = db.Column(db.BigInteger, nullable=False)
+    origen_nombre = db.Column(db.String(100), nullable=False)
+    destino_nombre = db.Column(db.String(100), nullable=False)
+    cliente_nombre = db.Column(db.String(100), nullable=False)
+    motivo = db.Column(db.Text, nullable=False)
+    usuario_id = db.Column(db.Integer, nullable=False)
+    usuario_nombre = db.Column(db.String(120), nullable=False)
+    fecha = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    detalle_json = db.Column(db.Text, nullable=False)
+
+
 class ArmadoObservacionImagen(db.Model):
     __tablename__ = 'armados_observacion_imagenes'
     __table_args__ = (

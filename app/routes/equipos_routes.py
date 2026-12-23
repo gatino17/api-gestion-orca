@@ -7,6 +7,7 @@ from ..models import EquiposIP, Centro, db, Armado, ArmadoCajaMovimiento, ActaEn
 from ..socketio_ext import emit_armado_event, emit_inventario_event
 from ..reservas_equipos import reserva_activa, serializar_reserva, bloquear_serie_reserva
 from ..equipo_revision_trazabilidad import error_uso_reserva, ip_revision, preparar_ip, aplicar_reserva
+from ..armado_destino import validar_contexto_armado
 from datetime import datetime
 
 equipos_bp = Blueprint('equipos', __name__)
@@ -296,6 +297,10 @@ def crear_equipo():
     if not centro:
         return jsonify({"error": "Centro no encontrado"}), 404
     try:
+        error_destino = validar_contexto_armado(data.get('armado_id'), centro.id_centro)
+        if error_destino:
+            db.session.rollback()
+            return jsonify({'error': error_destino}), 409
         conflicto = _validar_serie_al_guardar(data.get('numero_serie'))
         if conflicto:
             return jsonify(conflicto), 409
@@ -371,6 +376,12 @@ def actualizar_equipo(id_equipo):
     equipo = EquiposIP.query.get_or_404(id_equipo)
     data = request.json
     try:
+        if data.get('centro_id') is not None and str(data['centro_id']) != str(equipo.centro_id):
+            return jsonify({'error': 'El equipo cambio de centro. Actualiza la planilla antes de guardar.'}), 409
+        error_destino = validar_contexto_armado(data.get('armado_id'), equipo.centro_id)
+        if error_destino:
+            db.session.rollback()
+            return jsonify({'error': error_destino}), 409
         serie_nueva = data.get('numero_serie', equipo.numero_serie)
         bloquear_serie_reserva(serie_nueva)
         contexto = {**data, 'centro_id': equipo.centro_id}

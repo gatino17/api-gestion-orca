@@ -116,6 +116,8 @@ def observacion(armado_id):
     armado = (query.with_for_update() if request.method == 'PUT' else query).first_or_404()
     if request.method == 'GET':
         return jsonify(_serializar(armado))
+    if armado.estado == 'devuelto_bodega':
+        return jsonify(message='El armado fue devuelto a bodega. Su observacion se conserva como historial.'), 409
     if request.content_length and request.content_length > 12 * 1024 * 1024:
         return jsonify(message='El adjunto es demasiado grande. Usa hasta dos archivos de 5 MB cada uno.'), 413
     nuevos, antiguos = [], []
